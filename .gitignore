@@ -9,6 +9,7 @@ captures/
 live_calib/
 extracted_calib/
 out_frames/
+scan_out/
 calib/
 
 # Python environments & caches
