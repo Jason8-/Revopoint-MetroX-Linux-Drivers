@@ -70,15 +70,20 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 <script>
+const elMode = document.getElementById('mode');
+const elExp = document.getElementById('exposure');
+const elGain = document.getElementById('gain');
+const elStatus = document.getElementById('status');
+
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {}) });
   return r.json();
 }
 function applyConfig() {
-  post('/api/config', { mode: mode.value, exposure: +exposure.value, gain: +gain.value });
+  post('/api/config', { mode: elMode.value, exposure: +elExp.value, gain: +elGain.value });
 }
 function startScan() {
-  post('/api/scan/start', { mode: mode.value, exposure: +exposure.value, gain: +gain.value });
+  post('/api/scan/start', { mode: elMode.value, exposure: +elExp.value, gain: +elGain.value });
 }
 function stopScan() {
   post('/api/scan/stop', {});
@@ -89,7 +94,7 @@ function downloadPly(kind) {
 setInterval(async () => {
   try {
     const s = await (await fetch('/api/status')).json();
-    status.textContent = JSON.stringify(s, null, 2);
+    elStatus.textContent = JSON.stringify(s, null, 2);
   } catch (e) {}
 }, 800);
 </script>
