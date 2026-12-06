@@ -122,15 +122,29 @@ class ScannerSession:
         self.last_tris = 0
         self.latest_jpeg: Optional[bytes] = None
         self._stop_flag = False
+        self._paused = False
+        self._depth_dev: Optional[str] = None
         self._dev: Optional[MetroXDevice] = None
         self._cap = None
         self._calib = None
+
+    def _open_cap(self) -> None:
+        if not self._depth_dev:
+            return
+        cap = cv2.VideoCapture(self._depth_dev, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            raise RuntimeError(f"Failed to open {self._depth_dev}")
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"Y16 "))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 800)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
+        cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+        self._cap = cap
 
     def start(self) -> None:
         v4l = find_v4l2_devices()
         if not v4l["depth"]:
             raise RuntimeError("No MetroX DepthCam /dev/video* node found.")
-        depth_dev = v4l["depth"][0]
+        self._depth_dev = v4l["depth"][0]
 
         self._dev = MetroXDevice()
         self._dev.connect()
@@ -138,15 +152,8 @@ class ScannerSession:
         if not self.calib_path.exists():
             self._dev.download_calibration(self.calib_path.parent)
         self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
-        self._apply_locked(self.mode, self.exposure, self.gain)
-
-        self._cap = cv2.VideoCapture(depth_dev, cv2.CAP_V4L2)
-        if not self._cap.isOpened():
-            raise RuntimeError(f"Failed to open {depth_dev}")
-        self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"Y16 "))
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 800)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
-        self._cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+        self._apply_locked(self.mode, self.exposure, self.gain, reopen_cap=False)
+        self._open_cap()
 
         threading.Thread(target=self._capture_loop, daemon=True).start()
 
@@ -162,17 +169,27 @@ class ScannerSession:
                 pass
             self._dev.close()
 
-    def _apply_locked(self, mode: str, exposure: int, gain: int) -> None:
+    def _apply_locked(self, mode: str, exposure: int, gain: int, reopen_cap: bool = True) -> None:
         self.mode = mode
         self.exposure = exposure
         self.gain = gain
-        if self._dev is None:
-            return
-        if mode == "laser":
-            self._dev.configure_laser(width=800, height=600, exposure_us=exposure, gain=gain, laser_on=True)
-        else:
-            self._dev.configure_full_field(width=800, height=600, exposure_us=exposure, gain=gain, projector=True)
-        self.last_message = f"Configured {mode} (exp={exposure}us, gain={gain})"
+        if reopen_cap:
+            self._paused = True
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
+            time.sleep(0.05)
+        try:
+            if self._dev is not None:
+                if mode == "laser":
+                    self._dev.configure_laser(width=800, height=600, exposure_us=exposure, gain=gain, laser_on=True)
+                else:
+                    self._dev.configure_full_field(width=800, height=600, exposure_us=exposure, gain=gain, projector=True)
+                self.last_message = f"Configured {mode} (exp={exposure}us, gain={gain})"
+        finally:
+            if reopen_cap:
+                self._open_cap()
+                self._paused = False
 
     def apply_config(self, mode: str, exposure: int, gain: int) -> None:
         with self.lock:
@@ -216,7 +233,10 @@ class ScannerSession:
         threading.Thread(target=_fuse, daemon=True).start()
 
     def _capture_loop(self) -> None:
-        while not self._stop_flag and self._cap is not None:
+        while not self._stop_flag:
+            if self._paused or self._cap is None:
+                time.sleep(0.05)
+                continue
             ok, frame = self._cap.read()
             if not ok or frame is None:
                 time.sleep(0.02)

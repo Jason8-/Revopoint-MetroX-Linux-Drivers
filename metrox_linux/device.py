@@ -190,12 +190,14 @@ class MetroXDevice:
     ) -> None:
         """Configure the MetroX for full-field structured-light stereo capture."""
         cmds = [
+            preisp_cmd(0xB04, 0),
             preisp_cmd(0xB03, 0),
             preisp_cmd(0xB01, 0),
             preisp_cmd(0xB05, 0),
             preisp_cmd(0x707, 200, 600),
             preisp_cmd(0x483),
             preisp_cmd(0x904, 0),
+            preisp_cmd(0x484, 1),
             preisp_cmd(0x702, width, height, target="/dev/rk_preisp_1"),
             preisp_cmd(0x702, width, height, target="/dev/rk_preisp_2"),
             preisp_cmd(0x481, 1),
