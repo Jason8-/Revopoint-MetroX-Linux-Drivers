@@ -122,7 +122,8 @@ class ScannerSession:
         self.last_tris = 0
         self.latest_jpeg: Optional[bytes] = None
         self._stop_flag = False
-        self._paused = False
+        self._pending_config: Optional[tuple[str, int, int]] = None
+        self._config_event = threading.Event()
         self._depth_dev: Optional[str] = None
         self._dev: Optional[MetroXDevice] = None
         self._cap = None
@@ -152,7 +153,7 @@ class ScannerSession:
         if not self.calib_path.exists():
             self._dev.download_calibration(self.calib_path.parent)
         self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
-        self._apply_locked(self.mode, self.exposure, self.gain, reopen_cap=False)
+        self._apply_hardware(self.mode, self.exposure, self.gain)
         self._open_cap()
 
         threading.Thread(target=self._capture_loop, daemon=True).start()
@@ -169,38 +170,29 @@ class ScannerSession:
                 pass
             self._dev.close()
 
-    def _apply_locked(self, mode: str, exposure: int, gain: int, reopen_cap: bool = True) -> None:
+    def _apply_hardware(self, mode: str, exposure: int, gain: int) -> None:
         self.mode = mode
         self.exposure = exposure
         self.gain = gain
-        if reopen_cap:
-            self._paused = True
-            if self._cap is not None:
-                self._cap.release()
-                self._cap = None
-            time.sleep(0.05)
-        try:
-            if self._dev is not None:
-                if mode == "laser":
-                    self._dev.configure_laser(width=800, height=600, exposure_us=exposure, gain=gain, laser_on=True)
-                else:
-                    self._dev.configure_full_field(width=800, height=600, exposure_us=exposure, gain=gain, projector=True)
-                self.last_message = f"Configured {mode} (exp={exposure}us, gain={gain})"
-        finally:
-            if reopen_cap:
-                self._open_cap()
-                self._paused = False
+        if self._dev is not None:
+            if mode == "laser":
+                self._dev.configure_laser(width=800, height=600, exposure_us=exposure, gain=gain, laser_on=True)
+            else:
+                self._dev.configure_full_field(width=800, height=600, exposure_us=exposure, gain=gain, projector=True)
+            self.last_message = f"Configured {mode} (exp={exposure}us, gain={gain})"
 
     def apply_config(self, mode: str, exposure: int, gain: int) -> None:
         with self.lock:
-            self._apply_locked(mode, exposure, gain)
+            self._pending_config = (mode, exposure, gain)
+            self._config_event.clear()
+        self._config_event.wait(timeout=3.0)
 
     def start_scan(self, mode: str, exposure: int, gain: int) -> None:
+        self.apply_config(mode, exposure, gain)
         with self.lock:
-            self._apply_locked(mode, exposure, gain)
             self.captured.clear()
             self.scanning = True
-            self.last_message = f"Scanning ({mode})..."
+            self.last_message = f"Scanning ({self.mode})..."
 
     def stop_scan_and_fuse(self) -> None:
         with self.lock:
@@ -234,7 +226,22 @@ class ScannerSession:
 
     def _capture_loop(self) -> None:
         while not self._stop_flag:
-            if self._paused or self._cap is None:
+            pending = None
+            with self.lock:
+                if self._pending_config is not None:
+                    pending = self._pending_config
+                    self._pending_config = None
+            if pending is not None:
+                if self._cap is not None:
+                    self._cap.release()
+                    self._cap = None
+                    time.sleep(0.05)
+                try:
+                    self._apply_hardware(*pending)
+                    self._open_cap()
+                finally:
+                    self._config_event.set()
+            if self._cap is None:
                 time.sleep(0.05)
                 continue
             ok, frame = self._cap.read()
