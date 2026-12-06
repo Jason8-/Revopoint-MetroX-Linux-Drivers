@@ -160,6 +160,13 @@ class MetroXDevice:
             return self._hid_read()
         return None
 
+    def send_reg_op(self, reg: int, *values: int) -> None:
+        """Send a 0x0505 / 0x1000 HID register operation (used for mode transitions)."""
+        from .protocol import build_hid_packet
+
+        body = struct.pack(f"<III{len(values)}i", 0x100, reg, len(values), *values)
+        self._hid_write(build_hid_packet(0x0505, 0x1000, body=body))
+
     def imu_query(self, query: str = "imu&get_IMUStatus") -> bytes:
         """Send an IMU query via CMD_IMU (0x0104)."""
         self._hid_write(build_imu_packet(query))
@@ -188,7 +195,7 @@ class MetroXDevice:
         gain: int = 3,
         projector: bool = True,
     ) -> None:
-        """Configure the MetroX for full-field structured-light stereo capture."""
+        """Configure the MetroX for full-field structured-light stereo capture (from Capture3)."""
         cmds = [
             preisp_cmd(0xB03, 0),
             preisp_cmd(0xB01, 0),
@@ -199,12 +206,15 @@ class MetroXDevice:
             preisp_cmd(0x702, width, height, target="/dev/rk_preisp_1"),
             preisp_cmd(0x702, width, height, target="/dev/rk_preisp_2"),
             preisp_cmd(0x481, 1),
+            preisp_cmd(0x488, 0),
+            preisp_cmd(0x903, "0x10"),
             preisp_cmd(0xA05, gain, target="/dev/rk_preisp_1"),
             preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
+            preisp_cmd(0xB01, 1 if projector else 0),
             preisp_cmd(0x910, exposure_us),
             preisp_cmd(0x911, min(exposure_us, 3000)),
-            preisp_cmd(0xB07, 0),
-            preisp_cmd(0xB05, 1 if projector else 0),
+            preisp_cmd(0xB07, 81),
+            preisp_cmd(0x707, 210, 350),
             preisp_cmd(0x705, 5, target="/dev/rk_preisp_1"),
             preisp_cmd(0x705, 5, target="/dev/rk_preisp_2"),
             preisp_cmd(0xA04, 0, target="/dev/rk_preisp_1"),
