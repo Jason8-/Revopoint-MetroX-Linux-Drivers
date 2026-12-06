@@ -1,0 +1,335 @@
+"""Lightweight local Web UI ('metrox ui') for live preview, mode switching, and Start/Stop scanning."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from .calibration import parse_camparam_yaml
+from .device import MetroXDevice, find_v4l2_devices
+from .scanner import build_poisson_mesh, fuse_turntable_scan
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Revopoint MetroX Linux</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #11161d; color: #e6edf3; margin: 0; padding: 20px; }
+  h1 { margin: 0 0 16px; font-size: 20px; color: #58a6ff; }
+  .grid { display: grid; grid-template-columns: 320px 1fr; gap: 20px; align-items: start; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }
+  label { display: block; font-size: 13px; margin: 10px 0 4px; color: #8b949e; }
+  select, input, button { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  button { cursor: pointer; font-weight: 600; }
+  .btn-start { background: #238636; border-color: #2ea043; }
+  .btn-stop { background: #da3633; border-color: #f85149; }
+  .btn-sec { background: #1f6feb; border-color: #388bfd; }
+  .status { margin-top: 12px; font-family: monospace; font-size: 12px; background: #0d1117; padding: 10px; border-radius: 6px; white-space: pre-wrap; }
+  img { width: 100%; border-radius: 8px; border: 1px solid #30363d; background: #000; }
+</style>
+</head>
+<body>
+  <h1>Revopoint MetroX — Linux Control &amp; Scan UI</h1>
+  <div class="grid">
+    <div class="card">
+      <label>Scan Mode</label>
+      <select id="mode">
+        <option value="full-field">Full-Field (Structured Light)</option>
+        <option value="laser">Blue Laser (Parallel Lines)</option>
+      </select>
+      <label>Exposure (us): <span id="expVal">15000</span></label>
+      <input id="exposure" type="range" min="1000" max="50000" step="500" value="15000"
+             oninput="expVal.textContent=this.value">
+      <label>Gain: <span id="gainVal">5</span></label>
+      <input id="gain" type="range" min="1" max="15" step="1" value="5"
+             oninput="gainVal.textContent=this.value">
+      <div class="row">
+        <button class="btn-sec" onclick="applyConfig()">Apply Settings</button>
+      </div>
+      <div class="row">
+        <button class="btn-start" onclick="startScan()">Start Scan</button>
+        <button class="btn-stop" onclick="stopScan()">Stop &amp; Fuse</button>
+      </div>
+      <div class="row">
+        <button onclick="downloadPly('cloud')">Download Cloud (.ply)</button>
+        <button onclick="downloadPly('mesh')">Download Mesh (.ply)</button>
+      </div>
+      <div class="status" id="status">Initializing...</div>
+    </div>
+    <div class="card">
+      <img src="/stream.mjpg" alt="Live MetroX Stereo/Depth Preview">
+    </div>
+  </div>
+<script>
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {}) });
+  return r.json();
+}
+function applyConfig() {
+  post('/api/config', { mode: mode.value, exposure: +exposure.value, gain: +gain.value });
+}
+function startScan() {
+  post('/api/scan/start', { mode: mode.value, exposure: +exposure.value, gain: +gain.value });
+}
+function stopScan() {
+  post('/api/scan/stop', {});
+}
+function downloadPly(kind) {
+  window.location = '/api/download/' + kind;
+}
+setInterval(async () => {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    status.textContent = JSON.stringify(s, null, 2);
+  } catch (e) {}
+}, 800);
+</script>
+</body>
+</html>
+"""
+
+
+class ScannerSession:
+    """Thread-safe controller owning the MetroX HID handle and V4L2 video stream."""
+
+    def __init__(self, out_dir: str = "scan_out", calib_path: str = "calib/camparam.yaml") -> None:
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.calib_path = Path(calib_path)
+        self.lock = threading.Lock()
+        self.mode = "full-field"
+        self.exposure = 15000
+        self.gain = 5
+        self.scanning = False
+        self.fusing = False
+        self.captured: list[tuple[np.ndarray, np.ndarray]] = []
+        self.last_message = "Ready"
+        self.last_points = 0
+        self.last_tris = 0
+        self.latest_jpeg: Optional[bytes] = None
+        self._stop_flag = False
+        self._dev: Optional[MetroXDevice] = None
+        self._cap = None
+        self._calib = None
+
+    def start(self) -> None:
+        v4l = find_v4l2_devices()
+        if not v4l["depth"]:
+            raise RuntimeError("No MetroX DepthCam /dev/video* node found.")
+        depth_dev = v4l["depth"][0]
+
+        self._dev = MetroXDevice()
+        self._dev.connect()
+        self._dev.send_uvc_xu_init()
+        if not self.calib_path.exists():
+            self._dev.download_calibration(self.calib_path.parent)
+        self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
+        self._apply_locked(self.mode, self.exposure, self.gain)
+
+        self._cap = cv2.VideoCapture(depth_dev, cv2.CAP_V4L2)
+        if not self._cap.isOpened():
+            raise RuntimeError(f"Failed to open {depth_dev}")
+        self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"Y16 "))
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 800)
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
+        self._cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+
+        threading.Thread(target=self._capture_loop, daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop_flag = True
+        if self._cap is not None:
+            self._cap.release()
+        if self._dev is not None:
+            try:
+                self._dev.shell("echo s 0xb05 0 > /dev/rk_preisp")
+                self._dev.shell("echo s 0xb01 0 > /dev/rk_preisp")
+            except Exception:
+                pass
+            self._dev.close()
+
+    def _apply_locked(self, mode: str, exposure: int, gain: int) -> None:
+        self.mode = mode
+        self.exposure = exposure
+        self.gain = gain
+        if self._dev is None:
+            return
+        if mode == "laser":
+            self._dev.configure_laser(width=800, height=600, exposure_us=exposure, gain=gain, laser_on=True)
+        else:
+            self._dev.configure_full_field(width=800, height=600, exposure_us=exposure, gain=gain, projector=True)
+        self.last_message = f"Configured {mode} (exp={exposure}us, gain={gain})"
+
+    def apply_config(self, mode: str, exposure: int, gain: int) -> None:
+        with self.lock:
+            self._apply_locked(mode, exposure, gain)
+
+    def start_scan(self, mode: str, exposure: int, gain: int) -> None:
+        with self.lock:
+            self._apply_locked(mode, exposure, gain)
+            self.captured.clear()
+            self.scanning = True
+            self.last_message = f"Scanning ({mode})..."
+
+    def stop_scan_and_fuse(self) -> None:
+        with self.lock:
+            if not self.scanning:
+                return
+            self.scanning = False
+            frames = list(self.captured)
+            mode = self.mode
+            self.fusing = True
+            self.last_message = f"Fusing {len(frames)} frames..."
+
+        def _fuse():
+            import open3d as o3d
+
+            try:
+                pcd, _ = fuse_turntable_scan(frames, self._calib, voxel_size=0.8, remove_plane=True, mode=mode)
+                cloud_p = self.out_dir / "scan_cloud.ply"
+                o3d.io.write_point_cloud(str(cloud_p), pcd)
+                self.last_points = len(pcd.points)
+                if len(pcd.points) >= 500:
+                    mesh = build_poisson_mesh(pcd, depth=8)
+                    o3d.io.write_triangle_mesh(str(self.out_dir / "scan_mesh.ply"), mesh)
+                    self.last_tris = len(mesh.triangles)
+                self.last_message = f"Done: {self.last_points} pts, {self.last_tris} tris"
+            except Exception as exc:
+                self.last_message = f"Fuse error: {exc}"
+            finally:
+                self.fusing = False
+
+        threading.Thread(target=_fuse, daemon=True).start()
+
+    def _capture_loop(self) -> None:
+        while not self._stop_flag and self._cap is not None:
+            ok, frame = self._cap.read()
+            if not ok or frame is None:
+                time.sleep(0.02)
+                continue
+            arr = np.asarray(frame)
+            if arr.dtype != np.uint16:
+                arr = arr.view(np.uint16).reshape(1200, 800)
+            depth_u16 = arr[:600].copy()
+            raw_u8 = arr[600:1200].view(np.uint8).reshape(-1)
+            ir_left = raw_u8[:480000].reshape(600, 800).copy()
+            ir_right = raw_u8[480000:960000].reshape(600, 800).copy()
+
+            with self.lock:
+                if self.scanning and len(self.captured) < 120:
+                    if self.mode == "laser":
+                        self.captured.append((ir_left, ir_right))
+                    else:
+                        self.captured.append((depth_u16, ir_left))
+
+            # Build side-by-side preview (IR Left | Depth heatmap)
+            d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
+            d_color = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
+            l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
+            preview = np.hstack((l_bgr, d_color))
+            ok_j, jpg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            if ok_j:
+                self.latest_jpeg = jpg.tobytes()
+
+
+def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out") -> None:
+    """Start the MetroX Web UI server."""
+    session = ScannerSession(out_dir=out_dir)
+    session.start()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/":
+                body = HTML_PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/status":
+                data = json.dumps({
+                    "mode": session.mode,
+                    "exposure_us": session.exposure,
+                    "gain": session.gain,
+                    "scanning": session.scanning,
+                    "fusing": session.fusing,
+                    "captured_frames": len(session.captured),
+                    "last_points": session.last_points,
+                    "last_tris": session.last_tris,
+                    "message": session.last_message,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+            elif self.path.startswith("/api/download/"):
+                kind = self.path.rsplit("/", 1)[-1]
+                fname = "scan_mesh.ply" if kind == "mesh" else "scan_cloud.ply"
+                fpath = session.out_dir / fname
+                if not fpath.exists():
+                    self.send_error(404, f"{fname} not generated yet")
+                    return
+                blob = fpath.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+            elif self.path == "/stream.mjpg":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                try:
+                    while True:
+                        jpg = session.latest_jpeg
+                        if jpg:
+                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
+                        time.sleep(0.05)
+                except Exception:
+                    pass
+            else:
+                self.send_error(404)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            payload = json.loads(raw.decode("utf-8") or "{}")
+            if self.path == "/api/config":
+                session.apply_config(
+                    payload.get("mode", session.mode),
+                    int(payload.get("exposure", session.exposure)),
+                    int(payload.get("gain", session.gain)),
+                )
+            elif self.path == "/api/scan/start":
+                session.start_scan(
+                    payload.get("mode", session.mode),
+                    int(payload.get("exposure", session.exposure)),
+                    int(payload.get("gain", session.gain)),
+                )
+            elif self.path == "/api/scan/stop":
+                session.stop_scan_and_fuse()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    print(f"MetroX Web UI listening on http://{host}:{port}")
+    try:
+        httpd.serve_forever()
+    finally:
+        session.stop()
+        httpd.server_close()

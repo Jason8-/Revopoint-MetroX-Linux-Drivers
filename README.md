@@ -72,20 +72,24 @@ metrox info
 # 2. Download all factory calibration files from the scanner into calib/
 metrox dump-calib -o calib/
 
-# 3. Run a full multi-frame 3D turntable scan (captures frames, aligns via Open3D ICP, fuses point cloud & mesh)
+# 3. Launch the interactive Web UI (live camera preview, Full-Field/Laser mode switch, Start/Stop scan, PLY download)
+metrox ui --port 8080
+# Open http://<vm-or-host-ip>:8080 in your browser
+
+# 4. Or run a headless multi-frame 3D turntable scan from the CLI
 metrox scan --mode full-field --frames 30 --interval 0.4 --voxel 0.8 --mesh -o scan_out/
 # Outputs: scan_out/scan_cloud.ply and scan_out/scan_mesh.ply (open in CloudCompare, MeshLab, or Blender)
 
-# 4. Capture raw stacked Y16 frames (depth_u16 + ir_left_u8 + ir_right_u8) to .npy files
+# 5. Capture raw stacked Y16 frames (depth_u16 + ir_left_u8 + ir_right_u8) to .npy files
 metrox capture --mode full-field --width 800 --height 600 --exposure 15000 --gain 5 --frames 3 -o out_frames/
 
-# 5. Configure Blue Laser mode (7000us exposure, laser power 255) and capture frames
+# 6. Configure Blue Laser mode (7000us exposure, laser power 255) and capture frames
 metrox capture --mode laser --width 1600 --height 1200 --exposure 7000 --frames 3 -o out_frames/
 
-# 6. Rectify a single stereo IR pair and export a .ply point cloud
+# 7. Rectify a single stereo IR pair and export a .ply point cloud
 metrox reconstruct out_frames/frame_001_left.npy out_frames/frame_001_right.npy --calib calib/camparam.yaml -o cloud.ply
 
-# 7. Extract calibration files offline from a Windows USBPcap .pcapng capture
+# 8. Extract calibration files offline from a Windows USBPcap .pcapng capture
 metrox pcap-calib capture.pcapng -o extracted_calib/
 ```
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from metrox_linux.calibration import extract_calib_from_pcapng, parse_camparam_yaml, reconstruct_pointcloud
 from metrox_linux.device import MetroXDevice, find_v4l2_devices, grab_stereo_y16
 from metrox_linux.scanner import build_poisson_mesh, fuse_turntable_scan
+from metrox_linux.web_ui import serve_ui
 
 
 def cmd_info(_: argparse.Namespace) -> int:
@@ -206,6 +207,12 @@ def main() -> int:
     sc.add_argument("--mesh", action="store_true", help="Also generate a Poisson triangle mesh")
     sc.add_argument("-o", "--out", default="scan_out")
     sc.set_defaults(func=cmd_scan)
+
+    ui = sub.add_parser("ui", help="Launch live Web UI for camera preview, mode switching, and scanning")
+    ui.add_argument("--host", default="0.0.0.0")
+    ui.add_argument("--port", type=int, default=8080)
+    ui.add_argument("-o", "--out", default="scan_out")
+    ui.set_defaults(func=lambda a: (serve_ui(a.host, a.port, a.out) or 0))
 
     args = p.parse_args()
     return args.func(args)
