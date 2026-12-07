@@ -141,6 +141,20 @@ class ScannerSession:
         cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
         self._cap = cap
 
+    def _reset_uvc_format_yuy2(self) -> None:
+        """Toggle UVC to YUY2 and grab one frame so the ISP exits laser mode (0x3001 7)."""
+        if not self._depth_dev:
+            return
+        cap = cv2.VideoCapture(self._depth_dev, cv2.CAP_V4L2)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUY2"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 800)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 600)
+            cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+            cap.read()
+            cap.release()
+            time.sleep(0.05)
+
     def start(self) -> None:
         v4l = find_v4l2_devices()
         if not v4l["depth"]:
@@ -153,6 +167,8 @@ class ScannerSession:
         if not self.calib_path.exists():
             self._dev.download_calibration(self.calib_path.parent)
         self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
+        if self.mode != "laser":
+            self._reset_uvc_format_yuy2()
         self._apply_hardware(self.mode, self.exposure, self.gain)
         self._open_cap()
 
@@ -192,21 +208,20 @@ class ScannerSession:
         with self.lock:
             self.captured.clear()
             self.scanning = True
-            self.last_message = f"Scanning ({self.mode})..."
+            self.last_message = f"Scanning ({mode})..."
 
     def stop_scan_and_fuse(self) -> None:
         with self.lock:
-            if not self.scanning:
-                return
             self.scanning = False
             frames = list(self.captured)
             mode = self.mode
-            self.fusing = True
-            self.last_message = f"Fusing {len(frames)} frames..."
+        if not frames or self._calib is None:
+            self.last_message = "No frames captured."
+            return
+        self.fusing = True
+        self.last_message = f"Fusing {len(frames)} frames..."
 
-        def _fuse():
-            import open3d as o3d
-
+        def _fuse() -> None:
             try:
                 pcd, _ = fuse_turntable_scan(frames, self._calib, voxel_size=0.8, remove_plane=True, mode=mode)
                 cloud_p = self.out_dir / "scan_cloud.ply"
@@ -232,11 +247,14 @@ class ScannerSession:
                     pending = self._pending_config
                     self._pending_config = None
             if pending is not None:
+                prev_mode = self.mode
                 if self._cap is not None:
                     self._cap.release()
                     self._cap = None
                     time.sleep(0.05)
                 try:
+                    if prev_mode == "laser" and pending[0] != "laser":
+                        self._reset_uvc_format_yuy2()
                     self._apply_hardware(*pending)
                     self._open_cap()
                 finally:
