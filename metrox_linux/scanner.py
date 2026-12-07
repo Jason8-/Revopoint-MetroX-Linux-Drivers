@@ -610,8 +610,8 @@ def fuse_turntable_scan(
     return fuser.finalize(), stats
 
 
-def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.02, max_dist_mm: float = 3.5):
-    """Build a distance- and density-trimmed Poisson surface mesh from an oriented Open3D PointCloud."""
+def build_poisson_mesh(pcd, depth: int = 9, density_quantile: float = 0.01, max_dist_mm: float = 6.0, smooth_iters: int = 8):
+    """Build a smooth, distance- and density-trimmed Poisson surface mesh from an oriented PointCloud."""
     import open3d as o3d
 
     mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=depth)
@@ -626,5 +626,7 @@ def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.02, max_
         far = np.array([pcd_tree.search_knn_vector_3d(v, 1)[2][0] > max_d2 for v in mv])
         remove_mask |= far
     mesh.remove_vertices_by_mask(remove_mask)
+    if smooth_iters > 0 and len(mesh.triangles) > 0:
+        mesh = mesh.filter_smooth_taubin(number_of_iterations=smooth_iters)
     mesh.compute_vertex_normals()
     return mesh

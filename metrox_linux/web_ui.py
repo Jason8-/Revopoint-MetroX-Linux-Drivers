@@ -360,7 +360,7 @@ class ScannerSession:
         with self.lock:
             self._latest_scan_frame = None
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            self._fuser = IncrementalFuser(self._calib, voxel_size=0.8, remove_plane=True, mode=self.mode)
+            self._fuser = IncrementalFuser(self._calib, voxel_size=0.5, remove_plane=True, mode=self.mode)
             self.captured_frames = 0
             self.accepted_frames = 0
             self.last_points = 0
@@ -398,7 +398,7 @@ class ScannerSession:
                 o3d.io.write_point_cloud(str(cloud_p), pcd)
                 self.last_points = len(pcd.points)
                 if len(pcd.points) >= 500:
-                    mesh = build_poisson_mesh(pcd, depth=8)
+                    mesh = build_poisson_mesh(pcd, depth=9)
                     o3d.io.write_triangle_mesh(str(self.out_dir / f"{scan_id}_mesh.ply"), mesh)
                     self.last_tris = len(mesh.triangles)
                 self.last_message = f"Saved {scan_id}: {self.last_points} pts, {self.last_tris} tris"
