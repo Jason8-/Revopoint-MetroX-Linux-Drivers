@@ -262,33 +262,42 @@ class ScannerSession:
             self._config_event.clear()
         self._config_event.wait(timeout=3.0)
 
-    def _auto_tune_exposure_gain(self, ir_left: np.ndarray) -> None:
+    def _auto_tune_exposure_gain(self, ir_left: np.ndarray, depth_u16: Optional[np.ndarray] = None) -> None:
         """Closed-loop auto exposure (0x911) and gain (0x706) when manual mode is disabled."""
         now = time.monotonic()
         if self.manual or self._dev is None or (now - self._last_auto_ts) < 0.6:
             return
         self._last_auto_ts = now
 
-        sat_ratio = float((ir_left >= 250).mean())
-        if self.mode == "laser":
-            level = float(np.percentile(ir_left, 99.2))
-            lo, hi, sat_limit = 155.0, 225.0, 0.015
-        else:
-            nz = ir_left[ir_left > 8]
-            level = float(np.percentile(nz, 92)) if len(nz) > 200 else float(np.percentile(ir_left, 95))
-            lo, hi, sat_limit = 145.0, 215.0, 0.035
-
         new_exp, new_gain = self.exposure, self.gain
-        if sat_ratio > sat_limit or level > hi:
-            if new_gain > 3:
-                new_gain = max(1, new_gain - 1)
-            else:
-                new_exp = max(100, int(new_exp * 0.8))
-        elif level < lo and sat_ratio < sat_limit * 0.5:
-            if new_exp < 2200:
-                new_exp = min(3000, max(new_exp + 150, int(new_exp * 1.25)))
-            elif new_gain < 15:
-                new_gain = min(15, new_gain + 1)
+        if self.mode == "laser":
+            sat_ratio = float((ir_left >= 250).mean())
+            level = float(np.percentile(ir_left, 99.2))
+            if sat_ratio > 0.015 or level > 225.0:
+                if new_gain > 3:
+                    new_gain = max(1, new_gain - 1)
+                else:
+                    new_exp = max(100, int(new_exp * 0.8))
+            elif level < 155.0 and sat_ratio < 0.008:
+                if new_exp < 2200:
+                    new_exp = min(3000, max(new_exp + 150, int(new_exp * 1.25)))
+                elif new_gain < 15:
+                    new_gain = min(15, new_gain + 1)
+        else:
+            # Exclude saturated retroreflective turntable markers (>=240) so they don't underexpose the object
+            obj = ir_left[(ir_left > 8) & (ir_left < 240)]
+            level = float(np.percentile(obj, 85)) if len(obj) > 200 else 0.0
+            depth_nz = int((depth_u16 > 0).sum()) if depth_u16 is not None else 0
+            if level > 155.0:
+                if new_gain > 4:
+                    new_gain = max(1, new_gain - 1)
+                else:
+                    new_exp = max(700, int(new_exp * 0.85))
+            elif level < 85.0 or depth_nz < 10000:
+                if new_exp < 1400:
+                    new_exp = min(1800, max(new_exp + 150, int(new_exp * 1.2)))
+                elif new_gain < 8:
+                    new_gain = min(8, new_gain + 1)
 
         if new_exp != self.exposure or new_gain != self.gain:
             self.exposure = new_exp
@@ -449,7 +458,7 @@ class ScannerSession:
             raw_u8 = arr[600:1200].view(np.uint8).reshape(-1)
             ir_left = raw_u8[:480000].reshape(600, 800).copy()
             ir_right = raw_u8[480000:960000].reshape(600, 800).copy()
-            self._auto_tune_exposure_gain(ir_left)
+            self._auto_tune_exposure_gain(ir_left, depth_u16)
 
             with self.lock:
                 if self.scanning:
