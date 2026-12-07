@@ -281,11 +281,20 @@ class ScannerSession:
                     else:
                         self.captured.append((depth_u16, ir_left))
 
-            # Build side-by-side preview (IR Left | Depth heatmap)
-            d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
-            d_color = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
+            # Build side-by-side preview:
+            # - full-field: IR Left | Onboard Depth heatmap
+            # - laser:      IR Left | IR Right (host triangulates laser stripes during scan)
             l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
-            preview = np.hstack((l_bgr, d_color))
+            if self.mode == "laser":
+                r_pane = cv2.cvtColor(ir_right, cv2.COLOR_GRAY2BGR)
+                r_label = "IR Right (Stereo Laser)"
+            else:
+                d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
+                r_pane = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
+                r_label = "Onboard Depth"
+            cv2.putText(l_bgr, "IR Left", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
+            cv2.putText(r_pane, r_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
+            preview = np.hstack((l_bgr, r_pane))
             ok_j, jpg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
             if ok_j:
                 self.latest_jpeg = jpg.tobytes()
