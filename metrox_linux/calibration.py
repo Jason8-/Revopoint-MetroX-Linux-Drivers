@@ -7,7 +7,7 @@ import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 
 CALIBRATION_FILES = (
@@ -40,6 +40,71 @@ class StereoCalibration:
     p_l: list[list[float]]
     p_r: list[list[float]]
     q_matrix: list[list[float]]
+
+
+@dataclass
+class RgbCalibration:
+    """Parsed MetroX RGB camera intrinsics (Prgb.bin, Distort.bin) and Left-IR -> RGB extrinsics (LC_RT.bin)."""
+
+    width: int
+    height: int
+    camera_matrix: list[list[float]]
+    dist_coeffs: list[float]
+    r_left_to_rgb: list[list[float]]
+    t_left_to_rgb: list[float]
+
+
+def load_rgb_calibration(calib_dir: str | Path, width: int = 1600, height: int = 1200) -> Optional[RgbCalibration]:
+    """Load LC_RT.bin, Prgb.bin, and Distort.bin from calib_dir if present."""
+    d = Path(calib_dir)
+    lc_p, prgb_p, dist_p = d / "LC_RT.bin", d / "Prgb.bin", d / "Distort.bin"
+    if not (lc_p.exists() and prgb_p.exists() and dist_p.exists()):
+        return None
+    lc = parse_float_bin(lc_p, fmt="f")
+    prgb = parse_float_bin(prgb_p, fmt="f")
+    dist = parse_float_bin(dist_p, fmt="f")
+    if len(lc) < 12 or len(prgb) < 10 or len(dist) < 5:
+        return None
+    return RgbCalibration(
+        width=width,
+        height=height,
+        camera_matrix=_reshape(prgb[1:10], 3, 3),
+        dist_coeffs=dist[:5],
+        r_left_to_rgb=_reshape(lc[:9], 3, 3),
+        t_left_to_rgb=lc[9:12],
+    )
+
+
+def colorize_points_from_rgb(pts_left_mm: Any, rgb_bgr: Any, rgb_calib: RgbCalibration):
+    """Project Nx3 points in Left-IR coordinates (mm) into rgb_bgr and return Nx3 RGB floats in [0, 1]."""
+    import cv2
+    import numpy as np
+
+    pts = np.asarray(pts_left_mm, dtype=np.float64)
+    if len(pts) == 0:
+        return np.empty((0, 3), dtype=np.float64)
+
+    rh, rw = rgb_bgr.shape[:2]
+    k_rgb = np.array(rgb_calib.camera_matrix, dtype=np.float64)
+    k_rgb[0, 0] *= rw / float(rgb_calib.width)
+    k_rgb[0, 2] *= rw / float(rgb_calib.width)
+    k_rgb[1, 1] *= rh / float(rgb_calib.height)
+    k_rgb[1, 2] *= rh / float(rgb_calib.height)
+    dist = np.array(rgb_calib.dist_coeffs, dtype=np.float64)
+    r_mat = np.array(rgb_calib.r_left_to_rgb, dtype=np.float64)
+    t_vec = np.array(rgb_calib.t_left_to_rgb, dtype=np.float64).reshape(3, 1)
+    rvec, _ = cv2.Rodrigues(r_mat)
+
+    uv, _ = cv2.projectPoints(pts, rvec, t_vec, k_rgb, dist)
+    uv = np.rint(uv.reshape(-1, 2)).astype(np.int32)
+    u, v = uv[:, 0], uv[:, 1]
+    in_bounds = (u >= 0) & (u < rw) & (v >= 0) & (v < rh)
+
+    colors = np.full((len(pts), 3), 0.6, dtype=np.float64)
+    if in_bounds.any():
+        bgr = rgb_bgr[v[in_bounds], u[in_bounds]].astype(np.float64) / 255.0
+        colors[in_bounds] = bgr[:, ::-1]
+    return colors
 
 
 def _reshape(flat: list[float], rows: int, cols: int) -> list[list[float]]:
@@ -102,34 +167,36 @@ def parse_camparam_yaml(text: str) -> StereoCalibration:
     )
 
 
-def parse_float_bin(path: str | Path, endian: str = "<", fmt: str = "f") -> list[float]:
-    """Read a raw binary float32/float64 array file (e.g. Q.bin, LC_RT.bin, Distort.bin)."""
-    raw = Path(path).read_bytes()
-    elem_size = struct.calcsize(fmt)
-    count = len(raw) // elem_size
-    return list(struct.unpack(f"{endian}{count}{fmt}", raw[: count * elem_size]))
+def parse_float_bin(path: str | Path, fmt: str = "f") -> list[float]:
+    """Read raw IEEE-754 little-endian floats ('f' = float32, 'd' = float64) from a .bin file."""
+    blob = Path(path).read_bytes()
+    size = struct.calcsize(f"<{fmt}")
+    count = len(blob) // size
+    return list(struct.unpack_from(f"<{count}{fmt}", blob, 0))
 
 
-def write_ply(path: str | Path, points_xyz: Any, colors_rgb: Any | None = None) -> int:
-    """Write an Nx3 float array (and optional Nx3 uint8 RGB) to an ASCII PLY file."""
+def write_ply(path: str | Path, points_xyz: Any, colors_rgb: Any = None) -> int:
+    """Write Nx3 float points (and optional Nx3 uint8 RGB colors) to an ASCII PLY."""
     import numpy as np
 
-    pts = np.asarray(points_xyz, dtype=np.float32)
-    mask = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0) & (pts[:, 2] < 5000)
-    pts = pts[mask]
+    pts = np.asarray(points_xyz, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError(f"Expected Nx3 points, got {pts.shape}")
+    valid = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0.0)
+    pts = pts[valid]
 
-    has_color = colors_rgb is not None
-    if has_color:
-        cols = np.asarray(colors_rgb, dtype=np.uint8)[mask]
+    cols = None
+    if colors_rgb is not None:
+        cols = np.asarray(colors_rgb, dtype=np.uint8)[valid]
 
     with open(path, "w", encoding="utf-8") as f:
         f.write("ply\nformat ascii 1.0\n")
         f.write(f"element vertex {len(pts)}\n")
         f.write("property float x\nproperty float y\nproperty float z\n")
-        if has_color:
+        if cols is not None:
             f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
         f.write("end_header\n")
-        if has_color:
+        if cols is not None:
             for (x, y, z), (r, g, b) in zip(pts, cols):
                 f.write(f"{x:.3f} {y:.3f} {z:.3f} {int(r)} {int(g)} {int(b)}\n")
         else:
