@@ -577,12 +577,7 @@ class IncrementalFuser:
                 largest_id = int(np.argmax(np.bincount(valid_labels)))
                 pcd = pcd.select_by_index(np.nonzero(labels == largest_id)[0])
             pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.5, max_nn=30))
-            center = np.asarray(pcd.get_center(), dtype=np.float64)
-            pts_c = np.asarray(pcd.points) - center
-            nrm = np.asarray(pcd.normals)
-            flip = (pts_c * nrm).sum(axis=1) < 0
-            nrm[flip] *= -1
-            pcd.normals = o3d.utility.Vector3dVector(nrm)
+            pcd.orient_normals_consistent_tangent_plane(15)
         return pcd
 
 
@@ -615,7 +610,7 @@ def fuse_turntable_scan(
     return fuser.finalize(), stats
 
 
-def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.15, max_dist_mm: float = 2.5):
+def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.02, max_dist_mm: float = 3.5):
     """Build a distance- and density-trimmed Poisson surface mesh from an oriented Open3D PointCloud."""
     import open3d as o3d
 
