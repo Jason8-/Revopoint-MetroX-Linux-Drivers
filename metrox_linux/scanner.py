@@ -407,6 +407,8 @@ class IncrementalFuser:
         self.global_pcd = o3d.geometry.PointCloud()
         self.global_markers = np.empty((0, 3), dtype=np.float64)
         self.prev_transform = np.eye(4, dtype=np.float64)
+        self.last_kf_transform = np.eye(4, dtype=np.float64)
+        self.keyframes: list[tuple[object, np.ndarray]] = []
         self.frame_count = 0
         self.accepted_count = 0
 
@@ -455,6 +457,10 @@ class IncrementalFuser:
         pcd_ds = pcd.voxel_down_sample(voxel_size=self.voxel_size)
 
         if len(self.global_pcd.points) == 0:
+            if self.mode != "laser":
+                pcd_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
+                self.keyframes.append((o3d.geometry.PointCloud(pcd_ds), np.eye(4, dtype=np.float64)))
+                self.last_kf_transform = np.eye(4, dtype=np.float64)
             self.global_pcd += pcd_ds
             self._merge_markers(markers_3d)
             self.accepted_count += 1
@@ -534,25 +540,95 @@ class IncrementalFuser:
         accepted = (
             reg_fine.fitness >= self.min_fitness
             and reg_fine.inlier_rmse <= 1.0
-            and step_trans <= 20.0
-            and step_deg <= 20.0
+            and step_trans <= 12.0
+            and step_deg <= 12.0
         )
         if accepted:
             self.prev_transform = reg_fine.transformation
-            pcd_ds.transform(self.prev_transform)
-            self.global_pcd += pcd_ds
-            self.global_pcd = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
+            kf_delta = np.linalg.inv(self.last_kf_transform) @ self.prev_transform
+            kf_cos = float(np.clip((np.trace(kf_delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
+            kf_deg = float(np.degrees(np.arccos(kf_cos)))
+            if kf_deg >= 5.0:
+                if len(self.keyframes) < 120:
+                    self.keyframes.append((o3d.geometry.PointCloud(pcd_ds), self.prev_transform.copy()))
+                self.last_kf_transform = self.prev_transform.copy()
+                pcd_ds.transform(self.prev_transform)
+                self.global_pcd += pcd_ds
+                self.global_pcd = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
             self.accepted_count += 1
 
         return idx, len(pcd_ds.points), float(reg_fine.fitness), float(reg_fine.inlier_rmse), accepted
 
     def finalize(self):
-        """Clean outliers and orient normals on the accumulated global point cloud."""
+        """Run loop-closure PoseGraph (if keyframes exist), strip isolated clusters, and orient normals."""
         import open3d as o3d
+
+        if self.mode != "laser" and 4 <= len(self.keyframes) <= 120:
+            pg = o3d.pipelines.registration.PoseGraph()
+            for _, t_kf in self.keyframes:
+                pg.nodes.append(o3d.pipelines.registration.PoseGraphNode(t_kf.copy()))
+
+            n_kf = len(self.keyframes)
+            for i in range(n_kf):
+                pcd_i, t_i = self.keyframes[i]
+                # Odometry edge i -> i+1
+                if i + 1 < n_kf:
+                    pcd_j, t_j = self.keyframes[i + 1]
+                    t_rel = np.linalg.inv(t_j) @ t_i
+                    info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
+                        pcd_i, pcd_j, 2.5, t_rel
+                    )
+                    pg.edges.append(
+                        o3d.pipelines.registration.PoseGraphEdge(i, i + 1, t_rel, info, uncertain=False)
+                    )
+                # Loop-closure edges (check wrap-around and distant overlapping keyframes)
+                for j in range(i + 6, n_kf, 2):
+                    pcd_j, t_j = self.keyframes[j]
+                    t_init = np.linalg.inv(t_j) @ t_i
+                    reg = o3d.pipelines.registration.registration_icp(
+                        pcd_i,
+                        pcd_j,
+                        max_correspondence_distance=2.5,
+                        init=t_init,
+                        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+                        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=30),
+                    )
+                    if reg.fitness >= 0.50 and reg.inlier_rmse <= 1.0:
+                        info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
+                            pcd_i, pcd_j, 2.5, reg.transformation
+                        )
+                        pg.edges.append(
+                            o3d.pipelines.registration.PoseGraphEdge(
+                                i, j, reg.transformation, info, uncertain=True
+                            )
+                        )
+
+            option = o3d.pipelines.registration.GlobalOptimizationOption(
+                max_correspondence_distance=2.5,
+                edge_prune_threshold=0.25,
+                reference_node=0,
+            )
+            o3d.pipelines.registration.global_optimization(
+                pg,
+                o3d.pipelines.registration.GlobalOptimizationLevenbergMarquardt(),
+                o3d.pipelines.registration.GlobalOptimizationConvergenceCriteria(),
+                option,
+            )
+            rebuilt = o3d.geometry.PointCloud()
+            for idx_kf, (pcd_kf, _) in enumerate(self.keyframes):
+                part = o3d.geometry.PointCloud(pcd_kf)
+                part.transform(pg.nodes[idx_kf].pose)
+                rebuilt += part
+            self.global_pcd = rebuilt.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
 
         pcd = self.global_pcd
         if len(pcd.points) > 50:
             pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+            labels = np.array(pcd.cluster_dbscan(eps=8.0, min_points=20))
+            valid_labels = labels[labels >= 0]
+            if len(valid_labels) > 0:
+                largest_id = int(np.argmax(np.bincount(valid_labels)))
+                pcd = pcd.select_by_index(np.nonzero(labels == largest_id)[0])
             pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
             pcd.orient_normals_consistent_tangent_plane(30)
         return pcd
