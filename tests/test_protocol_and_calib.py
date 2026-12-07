@@ -149,5 +149,41 @@ class CalibrationTests(unittest.TestCase):
             self.assertIn("1.000 2.000 300.000", txt)
 
 
+class MarkerAlignmentTests(unittest.TestCase):
+    def test_align_by_markers_ransac_recovers_se3(self) -> None:
+        import numpy as np
+        from metrox_linux.scanner import _align_by_markers_ransac
+
+        ref = np.array([
+            [0.0, 0.0, 300.0],
+            [45.0, 10.0, 305.0],
+            [-30.0, 50.0, 315.0],
+            [20.0, -40.0, 290.0],
+            [60.0, -25.0, 325.0],
+            [-55.0, -15.0, 300.0],
+        ])
+        theta = 0.35
+        r_gt = np.array([
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        t_gt = np.array([12.0, -8.0, 5.0])
+        # src transformed by inverse, then shuffled, plus 1 outlier
+        t_true = np.eye(4)
+        t_true[:3, :3] = r_gt
+        t_true[:3, 3] = t_gt
+        t_inv = np.linalg.inv(t_true)
+        src_clean = (t_inv[:3, :3] @ ref.T).T + t_inv[:3, 3]
+        src = np.vstack((src_clean[[3, 0, 5, 1, 4]], np.array([[200.0, 200.0, 400.0]])))
+
+        res = _align_by_markers_ransac(src, ref)
+        self.assertIsNotNone(res)
+        t_est, n_inliers, rmse = res
+        self.assertEqual(n_inliers, 5)
+        self.assertLess(rmse, 1e-4)
+        self.assertTrue(np.allclose(t_est, t_true, atol=1e-3))
+
+
 if __name__ == "__main__":
     unittest.main()

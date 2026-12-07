@@ -14,7 +14,7 @@ import numpy as np
 
 from .calibration import parse_camparam_yaml
 from .device import MetroXDevice, find_v4l2_devices
-from .scanner import build_poisson_mesh, fuse_turntable_scan
+from .scanner import IncrementalFuser, build_poisson_mesh
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -116,7 +116,8 @@ class ScannerSession:
         self.gain = 5
         self.scanning = False
         self.fusing = False
-        self.captured: list[tuple[np.ndarray, np.ndarray]] = []
+        self.captured_frames = 0
+        self.accepted_frames = 0
         self.last_message = "Ready"
         self.last_points = 0
         self.last_tris = 0
@@ -124,6 +125,9 @@ class ScannerSession:
         self._stop_flag = False
         self._pending_config: Optional[tuple[str, int, int]] = None
         self._config_event = threading.Event()
+        self._latest_scan_frame: Optional[tuple[np.ndarray, np.ndarray]] = None
+        self._fuser: Optional[IncrementalFuser] = None
+        self._scan_thread: Optional[threading.Thread] = None
         self._depth_dev: Optional[str] = None
         self._dev: Optional[MetroXDevice] = None
         self._cap = None
@@ -203,27 +207,68 @@ class ScannerSession:
             self._config_event.clear()
         self._config_event.wait(timeout=3.0)
 
+    def _scan_worker(self) -> None:
+        while self.scanning and not self._stop_flag:
+            frame = None
+            with self.lock:
+                if self._latest_scan_frame is not None:
+                    frame = self._latest_scan_frame
+                    self._latest_scan_frame = None
+            if frame is None or self._fuser is None:
+                time.sleep(0.03)
+                continue
+            _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1])
+            self.captured_frames = self._fuser.frame_count
+            self.accepted_frames = self._fuser.accepted_count
+            self.last_points = len(self._fuser.global_pcd.points)
+            self.last_message = (
+                f"Scanning ({self.mode}): {self.accepted_frames}/{self.captured_frames} frames, "
+                f"{self.last_points} pts"
+            )
+            time.sleep(0.10 if self.mode == "laser" else 0.15)
+
     def start_scan(self, mode: str, exposure: int, gain: int) -> None:
+        if self.scanning or self.fusing:
+            return
         self.apply_config(mode, exposure, gain)
+        if self._calib is None:
+            self.last_message = "Calibration not loaded."
+            return
         with self.lock:
-            self.captured.clear()
+            self._latest_scan_frame = None
+            self._fuser = IncrementalFuser(self._calib, voxel_size=0.8, remove_plane=True, mode=self.mode)
+            self.captured_frames = 0
+            self.accepted_frames = 0
+            self.last_points = 0
+            self.last_tris = 0
             self.scanning = True
-            self.last_message = f"Scanning ({mode})..."
+            self.last_message = f"Scanning ({self.mode})..."
+        self._scan_thread = threading.Thread(target=self._scan_worker, daemon=True)
+        self._scan_thread.start()
 
     def stop_scan_and_fuse(self) -> None:
         with self.lock:
+            if not self.scanning:
+                return
             self.scanning = False
-            frames = list(self.captured)
-            mode = self.mode
-        if not frames or self._calib is None:
-            self.last_message = "No frames captured."
-            return
-        self.fusing = True
-        self.last_message = f"Fusing {len(frames)} frames..."
+            fuser = self._fuser
+            scan_thread = self._scan_thread
+            self.fusing = True
+            self.last_message = f"Finalizing {self.last_points} pts..."
 
         def _fuse() -> None:
+            import open3d as o3d
+
             try:
-                pcd, _ = fuse_turntable_scan(frames, self._calib, voxel_size=0.8, remove_plane=True, mode=mode)
+                if scan_thread is not None:
+                    scan_thread.join(timeout=5.0)
+                if fuser is None:
+                    self.last_message = "No active scan."
+                    return
+                pcd = fuser.finalize()
+                if len(pcd.points) == 0:
+                    self.last_message = "No 3D points captured."
+                    return
                 cloud_p = self.out_dir / "scan_cloud.ply"
                 o3d.io.write_point_cloud(str(cloud_p), pcd)
                 self.last_points = len(pcd.points)
@@ -275,11 +320,11 @@ class ScannerSession:
             ir_right = raw_u8[480000:960000].reshape(600, 800).copy()
 
             with self.lock:
-                if self.scanning and len(self.captured) < 120:
+                if self.scanning:
                     if self.mode == "laser":
-                        self.captured.append((ir_left, ir_right))
+                        self._latest_scan_frame = (ir_left, ir_right)
                     else:
-                        self.captured.append((depth_u16, ir_left))
+                        self._latest_scan_frame = (depth_u16, ir_left)
 
             # Build side-by-side preview:
             # - full-field: IR Left | Onboard Depth heatmap
@@ -324,7 +369,8 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     "gain": session.gain,
                     "scanning": session.scanning,
                     "fusing": session.fusing,
-                    "captured_frames": len(session.captured),
+                    "captured_frames": session.captured_frames,
+                    "accepted_frames": session.accepted_frames,
                     "last_points": session.last_points,
                     "last_tris": session.last_tris,
                     "message": session.last_message,
