@@ -46,8 +46,8 @@ HTML_PAGE = """<!DOCTYPE html>
         <option value="full-field">Full-Field (Structured Light)</option>
         <option value="laser">Blue Laser (Parallel Lines)</option>
       </select>
-      <label>Exposure (us): <span id="expVal">15000</span></label>
-      <input id="exposure" type="range" min="1000" max="50000" step="500" value="15000"
+      <label>Exposure (us): <span id="expVal">1000</span></label>
+      <input id="exposure" type="range" min="100" max="3000" step="50" value="1000"
              oninput="expVal.textContent=this.value">
       <label>Gain: <span id="gainVal">5</span></label>
       <input id="gain" type="range" min="1" max="15" step="1" value="5"
@@ -112,7 +112,7 @@ class ScannerSession:
         self.calib_path = Path(calib_path)
         self.lock = threading.Lock()
         self.mode = "full-field"
-        self.exposure = 15000
+        self.exposure = 1000
         self.gain = 5
         self.scanning = False
         self.fusing = False
@@ -293,17 +293,26 @@ class ScannerSession:
                     self._pending_config = None
             if pending is not None:
                 prev_mode = self.mode
-                if self._cap is not None:
-                    self._cap.release()
-                    self._cap = None
-                    time.sleep(0.05)
-                try:
-                    if prev_mode == "laser" and pending[0] != "laser":
-                        self._reset_uvc_format_yuy2()
-                    self._apply_hardware(*pending)
-                    self._open_cap()
-                finally:
-                    self._config_event.set()
+                if pending[0] == prev_mode and self._cap is not None and self._dev is not None:
+                    try:
+                        self.exposure = pending[1]
+                        self.gain = pending[2]
+                        self._dev.set_exposure_gain(pending[1], pending[2])
+                        self.last_message = f"Updated {self.mode} (exp={pending[1]}us, gain={pending[2]})"
+                    finally:
+                        self._config_event.set()
+                else:
+                    if self._cap is not None:
+                        self._cap.release()
+                        self._cap = None
+                        time.sleep(0.05)
+                    try:
+                        if prev_mode == "laser" and pending[0] != "laser":
+                            self._reset_uvc_format_yuy2()
+                        self._apply_hardware(*pending)
+                        self._open_cap()
+                    finally:
+                        self._config_event.set()
             if self._cap is None:
                 time.sleep(0.05)
                 continue

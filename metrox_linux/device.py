@@ -196,6 +196,8 @@ class MetroXDevice:
         projector: bool = True,
     ) -> None:
         """Configure the MetroX for full-field structured-light stereo capture (from Capture3)."""
+        pulse_us = max(100, min(int(exposure_us), 3000))
+        sensor_gain = max(1, min(int(gain), 20)) * 12
         cmds = [
             preisp_cmd(0xB03, 0),
             preisp_cmd(0xB01, 0),
@@ -210,9 +212,11 @@ class MetroXDevice:
             preisp_cmd(0x903, "0x10"),
             preisp_cmd(0xA05, gain, target="/dev/rk_preisp_1"),
             preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_1"),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_2"),
             preisp_cmd(0xB01, 1 if projector else 0),
-            preisp_cmd(0x910, exposure_us),
-            preisp_cmd(0x911, min(exposure_us, 3000)),
+            preisp_cmd(0x910, max(int(exposure_us), 7000)),
+            preisp_cmd(0x911, pulse_us),
             preisp_cmd(0xB07, 81),
             preisp_cmd(0x707, 210, 350),
             preisp_cmd(0x705, 5, target="/dev/rk_preisp_1"),
@@ -231,12 +235,14 @@ class MetroXDevice:
         width: int = 1600,
         height: int = 1200,
         exposure_us: int = 7000,
-        laser_exposure_us: int = 300,
+        laser_exposure_us: Optional[int] = None,
         laser_power: int = 255,
         gain: int = 3,
         laser_on: bool = True,
     ) -> None:
         """Configure the MetroX for blue-laser line stereo capture (from Capture2)."""
+        pulse_us = max(100, min(int(laser_exposure_us if laser_exposure_us is not None else exposure_us), 3000))
+        sensor_gain = max(1, min(int(gain), 20)) * 12
         cmds = [
             preisp_cmd(0x3001, 7),
             preisp_cmd(0x488, 0),
@@ -248,9 +254,11 @@ class MetroXDevice:
             preisp_cmd(0x702, width, height, target="/dev/rk_preisp_2"),
             preisp_cmd(0xA05, gain, target="/dev/rk_preisp_1"),
             preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_1"),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_2"),
             preisp_cmd(0xB01, 1 if laser_on else 0),
-            preisp_cmd(0x910, exposure_us),
-            preisp_cmd(0x911, laser_exposure_us),
+            preisp_cmd(0x910, max(int(exposure_us), 7000)),
+            preisp_cmd(0x911, pulse_us),
             preisp_cmd(0x48D, laser_power),
             preisp_cmd(0xB08, 1406),
             preisp_cmd(0xB04, 1),
@@ -258,6 +266,20 @@ class MetroXDevice:
         for c in cmds:
             self.shell(c)
             time.sleep(0.01)
+
+    def set_exposure_gain(self, exposure_us: int, gain: int) -> None:
+        """Update live exposure pulse (0x911, 100-3000us) and sensor gain (0x706) without restarting stream."""
+        pulse_us = max(100, min(int(exposure_us), 3000))
+        sensor_gain = max(1, min(int(gain), 20)) * 12
+        for c in (
+            preisp_cmd(0x911, pulse_us),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_1"),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_2"),
+            preisp_cmd(0xA05, gain, target="/dev/rk_preisp_1"),
+            preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
+        ):
+            self.shell(c)
+            time.sleep(0.005)
 
     def trigger_frame(self) -> None:
         """Send a frame/laser pulse trigger (0xb04 1)."""
