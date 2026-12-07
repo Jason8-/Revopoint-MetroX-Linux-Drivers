@@ -14,7 +14,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from .calibration import parse_camparam_yaml
+from .calibration import RgbCalibration, load_rgb_calibration, parse_camparam_yaml
 from .device import MetroXDevice, find_v4l2_devices
 from .scanner import IncrementalFuser, build_poisson_mesh
 
@@ -55,6 +55,8 @@ HTML_PAGE = """<!DOCTYPE html>
         <option value="full-field">Full-Field (Structured Light)</option>
         <option value="laser">Blue Laser (Parallel Lines)</option>
       </select>
+      <label class="check-row"><input id="highRes" type="checkbox" onchange="applyConfig()"> 2MP High-Res (1600x1200)</label>
+      <label class="check-row"><input id="rgbColor" type="checkbox" checked onchange="applyConfig()"> RGB Color Mapping</label>
       <label class="check-row"><input id="manual" type="checkbox" onchange="applyConfig()"> Manual Exposure &amp; Gain</label>
       <label>Exposure (us): <span id="expVal">1000</span></label>
       <input id="exposure" type="range" min="100" max="3000" step="50" value="1000" disabled
@@ -79,6 +81,8 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 <script>
 const elMode = document.getElementById('mode');
+const elHighRes = document.getElementById('highRes');
+const elRgbColor = document.getElementById('rgbColor');
 const elManual = document.getElementById('manual');
 const elExp = document.getElementById('exposure');
 const elGain = document.getElementById('gain');
@@ -97,10 +101,10 @@ function syncSliderLock() {
 }
 function applyConfig() {
   syncSliderLock();
-  post('/api/config', { mode: elMode.value, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
+  post('/api/config', { mode: elMode.value, high_res: elHighRes.checked, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
 }
 function startScan() {
-  post('/api/scan/start', { mode: elMode.value, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
+  post('/api/scan/start', { mode: elMode.value, high_res: elHighRes.checked, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
 }
 function stopScan() {
   post('/api/scan/stop', {});
@@ -136,6 +140,8 @@ setInterval(async () => {
   try {
     const s = await (await fetch('/api/status')).json();
     elManual.checked = !!s.manual;
+    elHighRes.checked = !!s.high_res;
+    elRgbColor.checked = !!s.rgb_color;
     syncSliderLock();
     if (!s.manual) {
       elExp.value = s.exposure_us;
@@ -164,6 +170,8 @@ class ScannerSession:
         self.calib_path = Path(calib_path)
         self.lock = threading.Lock()
         self.mode = "full-field"
+        self.high_res = False
+        self.rgb_color = True
         self.manual = False
         self.exposure = 1000
         self.gain = 5
@@ -175,28 +183,33 @@ class ScannerSession:
         self.last_points = 0
         self.last_tris = 0
         self.latest_jpeg: Optional[bytes] = None
+        self.latest_rgb_bgr: Optional[np.ndarray] = None
         self._stop_flag = False
-        self._pending_config: Optional[tuple[str, int, int, Optional[bool]]] = None
+        self._pending_config: Optional[tuple] = None
         self._config_event = threading.Event()
-        self._latest_scan_frame: Optional[tuple[np.ndarray, np.ndarray]] = None
+        self._latest_scan_frame: Optional[tuple] = None
         self._fuser: Optional[IncrementalFuser] = None
         self._scan_thread: Optional[threading.Thread] = None
         self._current_scan_id: Optional[str] = None
         self._last_auto_ts = 0.0
         self._depth_dev: Optional[str] = None
+        self._rgb_dev: Optional[str] = None
         self._dev: Optional[MetroXDevice] = None
         self._cap = None
         self._calib = None
+        self._rgb_calib: Optional[RgbCalibration] = None
 
     def _open_cap(self) -> None:
         if not self._depth_dev:
             return
+        w = 1600 if self.high_res else 800
+        h = 2400 if self.high_res else 1200
         cap = cv2.VideoCapture(self._depth_dev, cv2.CAP_V4L2)
         if not cap.isOpened():
             raise RuntimeError(f"Failed to open {self._depth_dev}")
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"Y16 "))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 800)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
         self._cap = cap
 
@@ -214,11 +227,37 @@ class ScannerSession:
             cap.release()
             time.sleep(0.05)
 
+    def _rgb_loop(self) -> None:
+        if not self._rgb_dev:
+            return
+        cap = cv2.VideoCapture(self._rgb_dev, cv2.CAP_V4L2)
+        if not cap.isOpened() and self._rgb_dev.startswith("/dev/video"):
+            cap = cv2.VideoCapture(int(self._rgb_dev.replace("/dev/video", "")), cv2.CAP_V4L2)
+        if not cap.isOpened():
+            return
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1600)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
+        try:
+            while not self._stop_flag:
+                if not self.rgb_color:
+                    time.sleep(0.2)
+                    continue
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    self.latest_rgb_bgr = frame
+                    time.sleep(0.2)
+                else:
+                    time.sleep(0.05)
+        finally:
+            cap.release()
+
     def start(self) -> None:
         v4l = find_v4l2_devices()
         if not v4l["depth"]:
             raise RuntimeError("No MetroX DepthCam /dev/video* node found.")
         self._depth_dev = v4l["depth"][0]
+        self._rgb_dev = v4l["rgb"][0] if v4l["rgb"] else None
 
         self._dev = MetroXDevice()
         self._dev.connect()
@@ -226,12 +265,15 @@ class ScannerSession:
         if not self.calib_path.exists():
             self._dev.download_calibration(self.calib_path.parent)
         self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
+        self._rgb_calib = load_rgb_calibration(self.calib_path.parent)
         if self.mode != "laser":
             self._reset_uvc_format_yuy2()
-        self._apply_hardware(self.mode, self.exposure, self.gain)
+        self._apply_hardware(self.mode, self.exposure, self.gain, self.high_res)
         self._open_cap()
 
         threading.Thread(target=self._capture_loop, daemon=True).start()
+        if self._rgb_dev:
+            threading.Thread(target=self._rgb_loop, daemon=True).start()
 
     def stop(self) -> None:
         self._stop_flag = True
@@ -245,20 +287,31 @@ class ScannerSession:
                 pass
             self._dev.close()
 
-    def _apply_hardware(self, mode: str, exposure: int, gain: int) -> None:
+    def _apply_hardware(self, mode: str, exposure: int, gain: int, high_res: Optional[bool] = None) -> None:
         self.mode = mode
         self.exposure = exposure
         self.gain = gain
+        if high_res is not None:
+            self.high_res = bool(high_res)
+        w, h = (1600, 1200) if self.high_res else (800, 600)
         if self._dev is not None:
             if mode == "laser":
-                self._dev.configure_laser(width=800, height=600, exposure_us=exposure, gain=gain, laser_on=True)
+                self._dev.configure_laser(width=w, height=h, exposure_us=exposure, gain=gain, laser_on=True)
             else:
-                self._dev.configure_full_field(width=800, height=600, exposure_us=exposure, gain=gain, projector=True)
-            self.last_message = f"Configured {mode} (exp={exposure}us, gain={gain})"
+                self._dev.configure_full_field(width=w, height=h, exposure_us=exposure, gain=gain, projector=True)
+            self.last_message = f"Configured {mode} {w}x{h} (exp={exposure}us, gain={gain})"
 
-    def apply_config(self, mode: str, exposure: int, gain: int, manual: Optional[bool] = None) -> None:
+    def apply_config(
+        self,
+        mode: str,
+        exposure: int,
+        gain: int,
+        manual: Optional[bool] = None,
+        high_res: Optional[bool] = None,
+        rgb_color: Optional[bool] = None,
+    ) -> None:
         with self.lock:
-            self._pending_config = (mode, exposure, gain, manual)
+            self._pending_config = (mode, exposure, gain, manual, high_res, rgb_color)
             self._config_event.clear()
         self._config_event.wait(timeout=3.0)
 
@@ -340,7 +393,7 @@ class ScannerSession:
             if frame is None or self._fuser is None:
                 time.sleep(0.03)
                 continue
-            _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1])
+            _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1], rgb_bgr=frame[2])
             self.captured_frames = self._fuser.frame_count
             self.accepted_frames = self._fuser.accepted_count
             self.last_points = len(self._fuser.global_pcd.points)
@@ -350,17 +403,29 @@ class ScannerSession:
             )
             time.sleep(0.10 if self.mode == "laser" else 0.15)
 
-    def start_scan(self, mode: str, exposure: int, gain: int, manual: Optional[bool] = None) -> None:
+    def start_scan(
+        self,
+        mode: str,
+        exposure: int,
+        gain: int,
+        manual: Optional[bool] = None,
+        high_res: Optional[bool] = None,
+        rgb_color: Optional[bool] = None,
+    ) -> None:
         if self.scanning or self.fusing:
             return
-        self.apply_config(mode, exposure, gain, manual=manual)
+        self.apply_config(mode, exposure, gain, manual=manual, high_res=high_res, rgb_color=rgb_color)
         if self._calib is None:
             self.last_message = "Calibration not loaded."
             return
         with self.lock:
             self._latest_scan_frame = None
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            self._fuser = IncrementalFuser(self._calib, voxel_size=0.5, remove_plane=True, mode=self.mode)
+            voxel = 0.25 if self.high_res else 0.5
+            rcal = self._rgb_calib if self.rgb_color else None
+            self._fuser = IncrementalFuser(
+                self._calib, voxel_size=voxel, remove_plane=True, mode=self.mode, rgb_calib=rcal
+            )
             self.captured_frames = 0
             self.accepted_frames = 0
             self.last_points = 0
@@ -418,9 +483,13 @@ class ScannerSession:
                     self._pending_config = None
             if pending is not None:
                 prev_mode = self.mode
+                prev_hr = self.high_res
                 if pending[3] is not None:
                     self.manual = bool(pending[3])
-                if pending[0] == prev_mode and self._cap is not None and self._dev is not None:
+                if pending[5] is not None:
+                    self.rgb_color = bool(pending[5])
+                new_hr = bool(pending[4]) if pending[4] is not None else self.high_res
+                if pending[0] == prev_mode and new_hr == prev_hr and self._cap is not None and self._dev is not None:
                     try:
                         if self.manual:
                             self.exposure = pending[1]
@@ -440,7 +509,7 @@ class ScannerSession:
                     try:
                         if prev_mode == "laser" and pending[0] != "laser":
                             self._reset_uvc_format_yuy2()
-                        self._apply_hardware(pending[0], pending[1], pending[2])
+                        self._apply_hardware(pending[0], pending[1], pending[2], high_res=new_hr)
                         self._open_cap()
                     finally:
                         self._config_event.set()
@@ -451,25 +520,27 @@ class ScannerSession:
             if not ok or frame is None:
                 time.sleep(0.02)
                 continue
+            sw = 1600 if self.high_res else 800
+            sh = 1200 if self.high_res else 600
+            plane = sw * sh
             arr = np.asarray(frame)
-            if arr.dtype != np.uint16:
-                arr = arr.view(np.uint16).reshape(1200, 800)
-            depth_u16 = arr[:600].copy()
-            raw_u8 = arr[600:1200].view(np.uint8).reshape(-1)
-            ir_left = raw_u8[:480000].reshape(600, 800).copy()
-            ir_right = raw_u8[480000:960000].reshape(600, 800).copy()
+            if arr.dtype != np.uint16 or arr.shape != (sh * 2, sw):
+                arr = arr.view(np.uint16).reshape(sh * 2, sw)
+            depth_u16 = arr[:sh].copy()
+            raw_u8 = arr[sh : sh * 2].view(np.uint8).reshape(-1)
+            ir_left = raw_u8[:plane].reshape(sh, sw).copy()
+            ir_right = raw_u8[plane : plane * 2].reshape(sh, sw).copy()
             self._auto_tune_exposure_gain(ir_left, depth_u16)
 
             with self.lock:
                 if self.scanning:
+                    rgb_snap = self.latest_rgb_bgr.copy() if (self.rgb_color and self.latest_rgb_bgr is not None) else None
                     if self.mode == "laser":
-                        self._latest_scan_frame = (ir_left, ir_right)
+                        self._latest_scan_frame = (ir_left, ir_right, rgb_snap)
                     else:
-                        self._latest_scan_frame = (depth_u16, ir_left)
+                        self._latest_scan_frame = (depth_u16, ir_left, rgb_snap)
 
-            # Build side-by-side preview:
-            # - full-field: IR Left | Onboard Depth heatmap
-            # - laser:      IR Left | IR Right (host triangulates laser stripes during scan)
+            # Build side-by-side preview scaled to 800x600 per pane
             l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
             if self.mode == "laser":
                 r_pane = cv2.cvtColor(ir_right, cv2.COLOR_GRAY2BGR)
@@ -478,6 +549,9 @@ class ScannerSession:
                 d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
                 r_pane = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
                 r_label = "Onboard Depth"
+            if sw != 800:
+                l_bgr = cv2.resize(l_bgr, (800, 600))
+                r_pane = cv2.resize(r_pane, (800, 600))
             cv2.putText(l_bgr, "IR Left", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
             cv2.putText(r_pane, r_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
             preview = np.hstack((l_bgr, r_pane))
@@ -506,6 +580,8 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
             elif self.path == "/api/status":
                 data = json.dumps({
                     "mode": session.mode,
+                    "high_res": session.high_res,
+                    "rgb_color": session.rgb_color,
                     "manual": session.manual,
                     "exposure_us": session.exposure,
                     "gain": session.gain,
@@ -583,6 +659,8 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     int(payload.get("exposure", session.exposure)),
                     int(payload.get("gain", session.gain)),
                     manual=payload.get("manual"),
+                    high_res=payload.get("high_res"),
+                    rgb_color=payload.get("rgb_color"),
                 )
             elif self.path == "/api/scan/start":
                 session.start_scan(
@@ -590,6 +668,8 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     int(payload.get("exposure", session.exposure)),
                     int(payload.get("gain", session.gain)),
                     manual=payload.get("manual"),
+                    high_res=payload.get("high_res"),
+                    rgb_color=payload.get("rgb_color"),
                 )
             elif self.path == "/api/scan/stop":
                 session.stop_scan_and_fuse()

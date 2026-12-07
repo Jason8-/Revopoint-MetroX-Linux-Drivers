@@ -6,9 +6,9 @@ from typing import Iterable, Optional
 
 import numpy as np
 
-from .calibration import StereoCalibration
+from .calibration import RgbCalibration, StereoCalibration, colorize_points_from_rgb
 
-_RECTIFY_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+_RECTIFY_CACHE: dict[tuple[int, int, int, int], tuple] = {}
 
 
 def _get_rectify_maps(calib: StereoCalibration, w: int, h: int, rect_h: Optional[int] = None):
@@ -44,7 +44,7 @@ def _get_rectify_maps(calib: StereoCalibration, w: int, h: int, rect_h: Optional
     )
     map_lx, map_ly = cv2.initUndistortRectifyMap(k_l, d_l, r1, p1, new_sz, cv2.CV_32FC1)
     map_rx, map_ry = cv2.initUndistortRectifyMap(k_r, d_r, r2, p2, new_sz, cv2.CV_32FC1)
-    res = (map_lx, map_ly, map_rx, map_ry, q_mat)
+    res = (map_lx, map_ly, map_rx, map_ry, q_mat, r1)
     _RECTIFY_CACHE[key] = res
     return res
 
@@ -58,6 +58,8 @@ def depth_to_open3d_pcd(
     scale_mm_per_unit: float = 0.01,
     outlier_nb: int = 20,
     outlier_std: float = 2.0,
+    rgb_bgr: Optional[np.ndarray] = None,
+    rgb_calib: Optional[RgbCalibration] = None,
 ):
     """Convert a MetroX on-board uint16 depth frame into a denoised Open3D PointCloud."""
     import open3d as o3d
@@ -79,7 +81,9 @@ def depth_to_open3d_pcd(
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
-    if ir_left is not None and len(pts) > 0:
+    if rgb_bgr is not None and rgb_calib is not None and len(pts) > 0:
+        pcd.colors = o3d.utility.Vector3dVector(colorize_points_from_rgb(pts, rgb_bgr, rgb_calib))
+    elif ir_left is not None and len(pts) > 0:
         gray = ir_left[v, u].astype(np.float64) / 255.0
         pcd.colors = o3d.utility.Vector3dVector(np.column_stack((gray, gray, gray)))
 
@@ -176,6 +180,8 @@ def laser_pair_with_markers(
     thresh: int = 20,
     z_min_mm: float = 120.0,
     z_max_mm: float = 550.0,
+    rgb_bgr: Optional[np.ndarray] = None,
+    rgb_calib: Optional[RgbCalibration] = None,
 ):
     """Extract laser-line 3D points (excluding markers) AND 3D marker centroids."""
     import cv2
@@ -183,7 +189,7 @@ def laser_pair_with_markers(
 
     h, w = ir_left.shape[:2]
     rect_h = int(h * 1.6)
-    map_lx, map_ly, map_rx, map_ry, q_mat = _get_rectify_maps(calib, w, h, rect_h=rect_h)
+    map_lx, map_ly, map_rx, map_ry, q_mat, r1 = _get_rectify_maps(calib, w, h, rect_h=rect_h)
 
     rect_l = cv2.remap(ir_left, map_lx, map_ly, cv2.INTER_LINEAR)
     rect_r = cv2.remap(ir_right, map_rx, map_ry, cv2.INTER_LINEAR)
@@ -247,7 +253,10 @@ def laser_pair_with_markers(
     xyz = _triangulate_uv_disp(pts_2d_disp, q_mat, z_min_mm, z_max_mm)
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(xyz)
-    if len(xyz) > 0:
+    if rgb_bgr is not None and rgb_calib is not None and len(xyz) > 0:
+        pts_left = (r1.T @ xyz.T).T
+        pcd.colors = o3d.utility.Vector3dVector(colorize_points_from_rgb(pts_left, rgb_bgr, rgb_calib))
+    elif len(xyz) > 0:
         pcd.paint_uniform_color([0.2, 0.7, 1.0])
     if len(xyz) > 20:
         pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
@@ -413,6 +422,7 @@ class IncrementalFuser:
         z_max_mm: float = 550.0,
         remove_plane: bool = True,
         mode: str = "full-field",
+        rgb_calib: Optional[RgbCalibration] = None,
     ) -> None:
         import open3d as o3d
 
@@ -423,6 +433,7 @@ class IncrementalFuser:
         self.z_max_mm = z_max_mm
         self.remove_plane = remove_plane
         self.mode = mode
+        self.rgb_calib = rgb_calib
         self.global_pcd = o3d.geometry.PointCloud()
         self.global_markers = np.empty((0, 3), dtype=np.float64)
         self.prev_transform = np.eye(4, dtype=np.float64)
@@ -442,7 +453,7 @@ class IncrementalFuser:
         if len(novel) > 0:
             self.global_markers = np.vstack((self.global_markers, novel))
 
-    def add_frame(self, a: np.ndarray, b: np.ndarray) -> tuple[int, int, float, float, bool]:
+    def add_frame(self, a: np.ndarray, b: np.ndarray, rgb_bgr: Optional[np.ndarray] = None) -> tuple[int, int, float, float, bool]:
         """Process and fuse one frame; returns (frame_idx, frame_pts, fitness, rmse, accepted)."""
         import open3d as o3d
 
@@ -451,9 +462,15 @@ class IncrementalFuser:
         markers_3d = np.empty((0, 3), dtype=np.float64)
 
         if self.mode == "laser":
-            pcd, markers_3d = laser_pair_with_markers(a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm)
+            pcd, markers_3d = laser_pair_with_markers(
+                a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm,
+                rgb_bgr=rgb_bgr, rgb_calib=self.rgb_calib,
+            )
         else:
-            pcd = depth_to_open3d_pcd(a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm)
+            pcd = depth_to_open3d_pcd(
+                a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm,
+                rgb_bgr=rgb_bgr, rgb_calib=self.rgb_calib,
+            )
 
         if self.remove_plane and self.mode != "laser" and len(pcd.points) >= 300:
             pcd = remove_turntable_plane(pcd)
@@ -586,7 +603,7 @@ class IncrementalFuser:
         if len(pcd.points) > 50:
             pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
             if self.mode != "laser":
-                if pcd.has_colors():
+                if self.rgb_calib is None and pcd.has_colors():
                     cols = np.asarray(pcd.colors)
                     non_marker = np.nonzero(cols.mean(axis=1) < 0.82)[0]
                     if len(non_marker) > 100:
