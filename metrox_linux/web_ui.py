@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from .calibration import RgbCalibration, load_rgb_calibration, parse_camparam_yaml
-from .device import MetroXDevice, find_v4l2_devices
+from .device import MetroXDevice, find_v4l2_devices, preisp_cmd
 from .scanner import IncrementalFuser, build_poisson_mesh
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -184,6 +184,7 @@ class ScannerSession:
         self.last_tris = 0
         self.latest_jpeg: Optional[bytes] = None
         self.latest_rgb_bgr: Optional[np.ndarray] = None
+        self._pause_rgb = False
         self._stop_flag = False
         self._pending_config: Optional[tuple] = None
         self._config_event = threading.Event()
@@ -214,6 +215,8 @@ class ScannerSession:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+        for _ in range(1):
+            cap.read()
         self._cap = cap
 
     def _reset_uvc_format_yuy2(self) -> None:
@@ -233,27 +236,49 @@ class ScannerSession:
     def _rgb_loop(self) -> None:
         if not self._rgb_dev:
             return
-        cap = cv2.VideoCapture(self._rgb_dev, cv2.CAP_V4L2)
-        if not cap.isOpened() and self._rgb_dev.startswith("/dev/video"):
-            cap = cv2.VideoCapture(int(self._rgb_dev.replace("/dev/video", "")), cv2.CAP_V4L2)
-        if not cap.isOpened():
-            return
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1600)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
+
+        def open_rgb():
+            c = cv2.VideoCapture(self._rgb_dev, cv2.CAP_V4L2)
+            if not c.isOpened():
+                return None
+            c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            c.set(cv2.CAP_PROP_FRAME_WIDTH, 1600)
+            c.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
+            return c
+
+        cap = open_rgb()
+        fail_cnt = 0
         try:
             while not self._stop_flag:
-                if not self.rgb_color:
-                    time.sleep(0.2)
+                if not self.rgb_color or self._pause_rgb:
+                    if cap is not None:
+                        cap.release()
+                        cap = None
+                        fail_cnt = 0
+                    time.sleep(0.25)
+                    continue
+                if cap is None:
+                    cap = open_rgb()
+                    if cap is None:
+                        time.sleep(5.0)
                     continue
                 ok, frame = cap.read()
                 if ok and frame is not None:
                     self.latest_rgb_bgr = frame
+                    fail_cnt = 0
                     time.sleep(0.2)
                 else:
-                    time.sleep(0.05)
+                    fail_cnt += 1
+                    if fail_cnt >= 3:
+                        cap.release()
+                        cap = None
+                        fail_cnt = 0
+                        time.sleep(5.0)
+                    else:
+                        time.sleep(0.2)
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
 
     def start(self) -> None:
         v4l = find_v4l2_devices()
@@ -316,7 +341,7 @@ class ScannerSession:
         with self.lock:
             self._pending_config = (mode, exposure, gain, manual, high_res, rgb_color)
             self._config_event.clear()
-        self._config_event.wait(timeout=3.0)
+        self._config_event.wait(timeout=20.0)
 
     def _auto_tune_exposure_gain(self, ir_left: np.ndarray, depth_u16: Optional[np.ndarray] = None) -> None:
         """Closed-loop auto exposure (0x911) and gain (0x706) when manual mode is disabled."""
@@ -328,17 +353,18 @@ class ScannerSession:
         new_exp, new_gain = self.exposure, self.gain
         if self.mode == "laser":
             sat_ratio = float((ir_left >= 250).mean())
-            level = float(np.percentile(ir_left, 99.2))
-            if sat_ratio > 0.015 or level > 225.0:
-                if new_gain > 3:
-                    new_gain = max(1, new_gain - 1)
+            non_sat = ir_left[ir_left < 240]
+            level = float(np.percentile(non_sat, 99.8)) if len(non_sat) > 500 else 0.0
+            if sat_ratio > 0.035 or level > 235.0:
+                if new_gain > 5:
+                    new_gain = max(5, new_gain - 1)
                 else:
-                    new_exp = max(100, int(new_exp * 0.8))
-            elif level < 155.0 and sat_ratio < 0.008:
-                if new_exp < 2200:
-                    new_exp = min(3000, max(new_exp + 150, int(new_exp * 1.25)))
-                elif new_gain < 15:
-                    new_gain = min(15, new_gain + 1)
+                    new_exp = max(1000, int(new_exp * 0.85))
+            elif level < 130.0 and sat_ratio < 0.02:
+                if new_exp < 1800:
+                    new_exp = min(1800, max(new_exp + 100, int(new_exp * 1.15)))
+                elif new_gain < 7:
+                    new_gain = min(7, new_gain + 1)
         else:
             # Exclude saturated retroreflective markers (>=240), but step down if the object itself blows out
             sat_ratio = float((ir_left >= 240).mean())
@@ -395,7 +421,7 @@ class ScannerSession:
                     frame = self._latest_scan_frame
                     self._latest_scan_frame = None
             if frame is None or self._fuser is None:
-                time.sleep(0.03)
+                time.sleep(0.005 if self.mode == "laser" else 0.03)
                 continue
             _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1], rgb_bgr=frame[2])
             self.captured_frames = self._fuser.frame_count
@@ -405,7 +431,8 @@ class ScannerSession:
                 f"Scanning ({self.mode}): {self.accepted_frames}/{self.captured_frames} frames, "
                 f"{self.last_points} pts"
             )
-            time.sleep(0.10 if self.mode == "laser" else 0.15)
+            if self.mode != "laser":
+                time.sleep(0.15)
 
     def start_scan(
         self,
@@ -425,7 +452,7 @@ class ScannerSession:
         with self.lock:
             self._latest_scan_frame = None
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            voxel = 0.25 if self._use_2mp() else 0.5
+            voxel = (0.18 if self._use_2mp() else 0.28) if self.mode == "laser" else (0.25 if self._use_2mp() else 0.5)
             rcal = self._rgb_calib if self.rgb_color else None
             self._fuser = IncrementalFuser(
                 self._calib, voxel_size=voxel, remove_plane=True, mode=self.mode, rgb_calib=rcal
@@ -467,7 +494,13 @@ class ScannerSession:
                 o3d.io.write_point_cloud(str(cloud_p), pcd)
                 self.last_points = len(pcd.points)
                 if len(pcd.points) >= 500:
-                    mesh = build_poisson_mesh(pcd, depth=9)
+                    if fuser.mode == "laser":
+                        p_depth = 9 if self._use_2mp() else 8
+                        mesh = build_poisson_mesh(
+                            pcd, depth=p_depth, density_quantile=0.005, max_dist_mm=9.0, smooth_iters=6
+                        )
+                    else:
+                        mesh = build_poisson_mesh(pcd, depth=9)
                     o3d.io.write_triangle_mesh(str(self.out_dir / f"{scan_id}_mesh.ply"), mesh)
                     self.last_tris = len(mesh.triangles)
                 self.last_message = f"Saved {scan_id}: {self.last_points} pts, {self.last_tris} tris"
@@ -506,62 +539,79 @@ class ScannerSession:
                     finally:
                         self._config_event.set()
                 else:
+                    self._pause_rgb = True
+                    time.sleep(0.3)
                     if self._cap is not None:
                         self._cap.release()
                         self._cap = None
                         time.sleep(0.05)
                     try:
                         if prev_mode == "laser" and pending[0] != "laser":
+                            if prev_hr and self._dev is not None:
+                                self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_1"))
+                                self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_2"))
+                                time.sleep(0.05)
                             self._reset_uvc_format_yuy2()
-                        self._apply_hardware(pending[0], pending[1], pending[2], high_res=new_hr)
+                        if pending[0] == "laser" and prev_mode != "laser" and not self.manual:
+                            exp_use, gain_use = 1800, 6
+                        elif pending[0] != "laser" and prev_mode == "laser" and not self.manual:
+                            exp_use, gain_use = 1000, 5
+                        else:
+                            exp_use, gain_use = pending[1], pending[2]
+                        self._apply_hardware(pending[0], exp_use, gain_use, high_res=new_hr)
                         self._open_cap()
                     finally:
+                        self._pause_rgb = self._use_2mp()
                         self._config_event.set()
             if self._cap is None:
                 time.sleep(0.05)
                 continue
-            ok, frame = self._cap.read()
-            if not ok or frame is None:
-                time.sleep(0.02)
+            try:
+                ok, frame = self._cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.02)
+                    continue
+                sw = 1600 if self._use_2mp() else 800
+                sh = 1200 if self._use_2mp() else 600
+                plane = sw * sh
+                arr = np.asarray(frame)
+                if arr.dtype != np.uint16 or arr.shape != (sh * 2, sw):
+                    arr = arr.view(np.uint16).reshape(sh * 2, sw)
+                depth_u16 = arr[:sh].copy()
+                raw_u8 = arr[sh : sh * 2].view(np.uint8).reshape(-1)
+                ir_left = raw_u8[:plane].reshape(sh, sw).copy()
+                ir_right = raw_u8[plane : plane * 2].reshape(sh, sw).copy()
+                self._auto_tune_exposure_gain(ir_left, depth_u16)
+
+                with self.lock:
+                    if self.scanning:
+                        rgb_snap = self.latest_rgb_bgr.copy() if (self.rgb_color and self.latest_rgb_bgr is not None) else None
+                        if self.mode == "laser":
+                            self._latest_scan_frame = (ir_left, ir_right, rgb_snap)
+                        else:
+                            self._latest_scan_frame = (depth_u16, ir_left, rgb_snap)
+
+                # Build side-by-side preview scaled to 800x600 per pane
+                l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
+                if self.mode == "laser":
+                    r_pane = cv2.cvtColor(ir_right, cv2.COLOR_GRAY2BGR)
+                    r_label = "IR Right (Stereo Laser)"
+                else:
+                    d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
+                    r_pane = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
+                    r_label = "Onboard Depth"
+                if sw != 800:
+                    l_bgr = cv2.resize(l_bgr, (800, 600))
+                    r_pane = cv2.resize(r_pane, (800, 600))
+                cv2.putText(l_bgr, "IR Left", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
+                cv2.putText(r_pane, r_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
+                preview = np.hstack((l_bgr, r_pane))
+                ok_j, jpg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                if ok_j:
+                    self.latest_jpeg = jpg.tobytes()
+            except Exception:
+                time.sleep(0.05)
                 continue
-            sw = 1600 if self._use_2mp() else 800
-            sh = 1200 if self._use_2mp() else 600
-            plane = sw * sh
-            arr = np.asarray(frame)
-            if arr.dtype != np.uint16 or arr.shape != (sh * 2, sw):
-                arr = arr.view(np.uint16).reshape(sh * 2, sw)
-            depth_u16 = arr[:sh].copy()
-            raw_u8 = arr[sh : sh * 2].view(np.uint8).reshape(-1)
-            ir_left = raw_u8[:plane].reshape(sh, sw).copy()
-            ir_right = raw_u8[plane : plane * 2].reshape(sh, sw).copy()
-            self._auto_tune_exposure_gain(ir_left, depth_u16)
-
-            with self.lock:
-                if self.scanning:
-                    rgb_snap = self.latest_rgb_bgr.copy() if (self.rgb_color and self.latest_rgb_bgr is not None) else None
-                    if self.mode == "laser":
-                        self._latest_scan_frame = (ir_left, ir_right, rgb_snap)
-                    else:
-                        self._latest_scan_frame = (depth_u16, ir_left, rgb_snap)
-
-            # Build side-by-side preview scaled to 800x600 per pane
-            l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
-            if self.mode == "laser":
-                r_pane = cv2.cvtColor(ir_right, cv2.COLOR_GRAY2BGR)
-                r_label = "IR Right (Stereo Laser)"
-            else:
-                d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
-                r_pane = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
-                r_label = "Onboard Depth"
-            if sw != 800:
-                l_bgr = cv2.resize(l_bgr, (800, 600))
-                r_pane = cv2.resize(r_pane, (800, 600))
-            cv2.putText(l_bgr, "IR Left", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
-            cv2.putText(r_pane, r_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
-            preview = np.hstack((l_bgr, r_pane))
-            ok_j, jpg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
-            if ok_j:
-                self.latest_jpeg = jpg.tobytes()
 
 
 def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out") -> None:

@@ -92,80 +92,38 @@ def depth_to_open3d_pcd(
     return pcd
 
 
-def _detect_markers_and_mask(rect_img: np.ndarray, marker_thresh: int = 30) -> tuple[list[tuple[float, float, float]], np.ndarray]:
-    """Detect circular retroreflective markers and return ([(cx, cy, area), ...], dilated_mask)."""
-    import cv2
-
-    binary = (rect_img >= marker_thresh).astype(np.uint8)
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    markers: list[tuple[float, float, float]] = []
-    mask = np.zeros_like(binary)
-
-    for idx in range(1, num_labels):
-        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
-        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
-        area = int(stats[idx, cv2.CC_STAT_AREA])
-        if 4 <= bw <= 45 and 4 <= bh <= 45 and area >= 14:
-            aspect = bw / float(max(bh, 1))
-            fill = area / float(bw * bh)
-            if 0.30 <= aspect <= 3.0 and fill >= 0.35:
-                markers.append((float(centroids[idx, 0]), float(centroids[idx, 1]), float(area)))
-                mask[labels == idx] = 255
-
-    if markers:
-        kernel = np.ones((5, 5), np.uint8)
-        mask = cv2.dilate(mask, kernel, iterations=1)
-    return markers, mask
+def _get_r1(calib: StereoCalibration, w: int, h: int) -> np.ndarray:
+    """Return cached left rectification rotation R1 mapping rectified Q coords -> unrectified left cam."""
+    return _get_rectify_maps(calib, w, h, rect_h=int(h * 1.6))[5]
 
 
-def _extract_vertical_peaks(
-    img: np.ndarray,
-    thresh: int = 20,
-    exclude_mask: Optional[np.ndarray] = None,
-    max_width: int = 7,
-) -> list[np.ndarray]:
-    """Find sub-pixel vertical laser-line centers (row indices) for each column x, excluding thick blobs."""
-    h, w = img.shape
-    f = img.astype(np.float32)
-    if exclude_mask is not None:
-        f = np.where(exclude_mask > 0, 0.0, f)
-    peaks_per_col: list[np.ndarray] = []
-    # Local vertical maxima above threshold
-    is_peak = f >= thresh
-    is_peak[1:-1, :] &= (f[1:-1, :] >= f[:-2, :]) & (f[1:-1, :] > f[2:, :])
-    is_peak[0, :] = False
-    is_peak[-1, :] = False
-
-    half_w = max_width // 2 + 1
-    for x in range(w):
-        ys = np.nonzero(is_peak[:, x])[0]
-        if len(ys) == 0:
-            peaks_per_col.append(np.empty(0, dtype=np.float32))
-            continue
-        valid_sub: list[float] = []
-        col = f[:, x]
-        for y0 in ys:
-            # Reject wide bright blobs that survived the mask
-            y_check_lo = max(0, y0 - half_w)
-            y_check_hi = min(h, y0 + half_w + 1)
-            if int((col[y_check_lo:y_check_hi] >= thresh).sum()) > max_width:
-                continue
-            y_lo = max(0, y0 - 2)
-            y_hi = min(h, y0 + 3)
-            weights = col[y_lo:y_hi]
-            idx = np.arange(y_lo, y_hi, dtype=np.float32)
-            valid_sub.append(float((weights * idx).sum() / max(float(weights.sum()), 1e-6)))
-        peaks_per_col.append(np.array(valid_sub, dtype=np.float32) if valid_sub else np.empty(0, dtype=np.float32))
-    return peaks_per_col
+def _raw_disp_bounds(calib: StereoCalibration, h: int, z_min_mm: float, z_max_mm: float) -> tuple[float, float]:
+    """Compute valid disparity (yl - yr) bounds at image height h for [z_min_mm, z_max_mm] using Q_full."""
+    q_full = np.array(calib.q_matrix, dtype=np.float64).reshape(4, 4)
+    sy = calib.height / float(h)
+    q23, q32, q33 = float(q_full[2, 3]), float(q_full[3, 2]), float(q_full[3, 3])
+    d_near = (q23 / z_min_mm - q33) / q32 / sy
+    d_far = (q23 / z_max_mm - q33) / q32 / sy
+    return (min(d_near, d_far), max(d_near, d_far))
 
 
-def _triangulate_uv_disp(pts_uv_disp: list[tuple[float, float, float]], q_mat: np.ndarray, z_min_mm: float, z_max_mm: float) -> np.ndarray:
-    """Triangulate [(u, v, disp), ...] with Q matrix into Nx3 mm coordinates filtered by Z range."""
+def _triangulate_raw_q(
+    pts_uv_disp: list[tuple[float, float, float]],
+    calib: StereoCalibration,
+    w: int,
+    h: int,
+    z_min_mm: float,
+    z_max_mm: float,
+) -> np.ndarray:
+    """Triangulate hardware-rectified [(u, v, disp), ...] at (w, h) using full-res Q matrix into Nx3 mm."""
     if not pts_uv_disp:
         return np.empty((0, 3), dtype=np.float64)
-    arr = np.array(pts_uv_disp, dtype=np.float64)
-    hom = np.column_stack((arr, np.ones(len(arr), dtype=np.float64)))
-    xyz_h = (q_mat @ hom.T).T
+    q_full = np.array(calib.q_matrix, dtype=np.float64).reshape(4, 4)
+    sx = calib.width / float(w)
+    sy = calib.height / float(h)
+    arr = np.asarray(pts_uv_disp, dtype=np.float64)
+    hom = np.column_stack((arr[:, 0] * sx, arr[:, 1] * sy, arr[:, 2] * sy, np.ones(len(arr), dtype=np.float64)))
+    xyz_h = (q_full @ hom.T).T
     w_div = xyz_h[:, 3:4]
     valid_w = np.abs(w_div[:, 0]) > 1e-8
     xyz = xyz_h[valid_w, :3] / w_div[valid_w]
@@ -173,87 +131,358 @@ def _triangulate_uv_disp(pts_uv_disp: list[tuple[float, float, float]], q_mat: n
     return xyz[z_mask]
 
 
+def _detect_markers_and_mask(img: np.ndarray) -> tuple[list[tuple[float, float, float]], np.ndarray]:
+    """Detect bright circular retroreflective markers and return ([(cx, cy, area), ...], dilated_mask)."""
+    import cv2
+
+    s = img.shape[1] / 800.0
+    # Broad mask suppresses both bright and dim/grazing markers so none leak into laser ridges
+    b_mask = (img >= 25).astype(np.uint8)
+    nm, lab_m, stats_m, _ = cv2.connectedComponentsWithStats(b_mask, connectivity=8)
+    mask = np.zeros_like(b_mask)
+    min_dim_m = max(3, int(3 * s))
+    max_dim_m = max(10, int(42 * s))
+    min_area_m = max(8, int(8 * s * s))
+    for idx in range(1, nm):
+        x0 = int(stats_m[idx, cv2.CC_STAT_LEFT])
+        y0 = int(stats_m[idx, cv2.CC_STAT_TOP])
+        bw = int(stats_m[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats_m[idx, cv2.CC_STAT_HEIGHT])
+        area = int(stats_m[idx, cv2.CC_STAT_AREA])
+        if min_dim_m <= bw <= max_dim_m and min_dim_m <= bh <= max_dim_m and area >= min_area_m:
+            aspect = bw / float(max(bh, 1))
+            fill = area / float(bw * bh)
+            if 0.25 <= aspect <= 3.5 and fill >= 0.40:
+                sub_lab = lab_m[y0 : y0 + bh, x0 : x0 + bw]
+                mask[y0 : y0 + bh, x0 : x0 + bw][sub_lab == idx] = 255
+    k_dil = max(3, int(round(7 * s)) | 1)
+    mask = cv2.dilate(mask, np.ones((k_dil, k_dil), np.uint8), iterations=1)
+
+    # Strict bright markers with intensity-weighted centroids for sub-pixel 3D tracking
+    binary = (img >= 35).astype(np.uint8)
+    n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    markers: list[tuple[float, float, float]] = []
+    min_dim = max(4, int(4 * s))
+    max_dim = max(12, int(40 * s))
+    min_area = max(14, int(14 * s * s))
+    for idx in range(1, n_lab):
+        x0 = int(stats[idx, cv2.CC_STAT_LEFT])
+        y0 = int(stats[idx, cv2.CC_STAT_TOP])
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if min_dim <= bw <= max_dim and min_dim <= bh <= max_dim and area >= min_area:
+            aspect = bw / float(max(bh, 1))
+            fill = area / float(bw * bh)
+            if 0.30 <= aspect <= 3.0 and fill >= 0.45:
+                sub_comp = labels[y0 : y0 + bh, x0 : x0 + bw] == idx
+                sub_img = img[y0 : y0 + bh, x0 : x0 + bw]
+                if int(sub_img[sub_comp].max()) >= 65:
+                    ys, xs = np.nonzero(sub_comp)
+                    wt = sub_img[ys, xs].astype(np.float64)
+                    wsum = float(wt.sum())
+                    cx = x0 + float((xs * wt).sum() / wsum)
+                    cy = y0 + float((ys * wt).sum() / wsum)
+                    markers.append((cx, cy, float(area)))
+    return markers, mask
+
+
+def _match_markers_raw(
+    ml: list[tuple[float, float, float]],
+    mr: list[tuple[float, float, float]],
+    calib: StereoCalibration,
+    w: int,
+    h: int,
+    z_min_mm: float = 120.0,
+    z_max_mm: float = 550.0,
+) -> np.ndarray:
+    """Match stereo markers 1-to-1 along vertical epipolar lines and triangulate with Q_full."""
+    s = w / 800.0
+    d_lo, d_hi = _raw_disp_bounds(calib, h, z_min_mm, z_max_mm)
+    pairs: list[tuple[int, int, float, float, float, float, float]] = []
+    for i, (xl, yl, al) in enumerate(ml):
+        for j, (xr, yr, ar) in enumerate(mr):
+            dx = xl - xr
+            dy = yl - yr
+            ratio = max(al, ar) / max(min(al, ar), 1.0)
+            if abs(dx) <= 2.0 * s and d_lo <= dy <= d_hi and ratio <= 2.2:
+                pairs.append((i, j, xl, yl, dy, dx, ratio))
+
+    if len(pairs) < 3:
+        return np.empty((0, 3), dtype=np.float64)
+
+    # Primary path: seeded RANSAC fitting disparity plane dy = a*x + b*y + c (planar turntable markers)
+    best_in = np.empty(0, dtype=int)
+    if len(pairs) >= 4:
+        p_mat = np.array([[p[2], p[3], 1.0] for p in pairs], dtype=np.float64)
+        y_vec = np.array([p[4] for p in pairs], dtype=np.float64)
+        rng = np.random.default_rng(42)
+        n_p = len(pairs)
+        thresh_px = 2.5 * s
+        for _ in range(min(300, n_p * n_p)):
+            idx = rng.choice(n_p, 3, replace=False)
+            if len({pairs[k][0] for k in idx}) < 3 or len({pairs[k][1] for k in idx}) < 3:
+                continue
+            sub_p = p_mat[idx]
+            if abs(np.linalg.det(sub_p)) < 1e-3:
+                continue
+            coef = np.linalg.solve(sub_p, y_vec[idx])
+            inl = np.nonzero(np.abs(p_mat @ coef - y_vec) <= thresh_px)[0]
+            if len(inl) > len(best_in):
+                best_in = inl
+
+    if len(best_in) >= 4:
+        cands = sorted((abs(pairs[k][5]), k) for k in best_in)
+    else:
+        # Fallback path: densest disparity cluster within +-120*s px (supports non-planar marker layouts)
+        ds = np.array([p[4] for p in pairs], dtype=np.float64)
+        win = 120.0 * s
+        best_med = float(np.median(ds))
+        best_cnt = 0
+        for d0 in ds:
+            in_win = np.abs(ds - d0) <= win
+            cnt = int(in_win.sum())
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_med = float(np.median(ds[in_win]))
+        cands = [
+            (abs(pairs[k][5]) * 20.0 + abs(pairs[k][4] - best_med) * 0.15, k)
+            for k in range(len(pairs))
+            if abs(pairs[k][4] - best_med) <= win
+        ]
+        cands.sort()
+
+    used_l: set[int] = set()
+    used_r: set[int] = set()
+    matched_uvd: list[tuple[float, float, float]] = []
+    for _, k in cands:
+        i, j, xl, yl, dy, _, _ = pairs[k]
+        if i in used_l or j in used_r:
+            continue
+        used_l.add(i)
+        used_r.add(j)
+        matched_uvd.append((xl, yl, dy))
+    return _triangulate_raw_q(matched_uvd, calib, w, h, z_min_mm, z_max_mm)
+
+
+def _extract_laser_curves(
+    img: np.ndarray,
+    exclude_mask: Optional[np.ndarray] = None,
+    thresh: float = 30.0,
+    min_raw: int = 40,
+) -> list[dict[int, float]]:
+    """Extract smooth sub-pixel vertical laser curves {x: y_subpixel} immune to ISP zero flanks."""
+    import cv2
+
+    h, w = img.shape[:2]
+    s = w / 800.0
+    off = max(5, int(round(5 * s)))
+    pad = off + 1
+    # Zero-copy 4-tap vertical median background ignores both the laser peak and adjacent ISP 0-trench pixels
+    bg = np.zeros((h, w), dtype=np.float32)
+    both_bg = np.zeros((h, w), dtype=np.float32)
+    v0 = img[: h - 2 * pad].astype(np.float32)
+    v1 = img[1 : h - 2 * pad + 1].astype(np.float32)
+    v2 = img[2 * pad - 1 : h - 1].astype(np.float32)
+    v3 = img[2 * pad :].astype(np.float32)
+    vmin = np.minimum(np.minimum(v0, v1), np.minimum(v2, v3))
+    vmax = np.maximum(np.maximum(v0, v1), np.maximum(v2, v3))
+    bg[pad : h - pad] = (v0 + v1 + v2 + v3 - vmin - vmax) * 0.5
+    # Two-sided floor prevents intensity step edges from masquerading as laser ridges
+    both_bg[pad : h - pad] = np.maximum(np.minimum(v0, v1), np.minimum(v2, v3))
+    img_f = img.astype(np.float32)
+    f = np.maximum(img_f - bg, 0.0)
+    if exclude_mask is not None:
+        f = np.where(exclude_mask > 0, 0.0, f)
+
+    k_nms = max(5, int(round(13 * s)) | 1)
+    loc_max = cv2.dilate(f, np.ones((k_nms, 1), np.uint8))
+    is_peak = (f >= float(thresh)) & ((img_f - both_bg) >= 5.0) & (img >= min_raw) & (f == loc_max)
+    is_peak[1:, :] &= ~(is_peak[:-1, :] & (f[1:, :] == f[:-1, :]))
+    border = pad
+    is_peak[:border, :] = False
+    is_peak[-border:, :] = False
+
+    k_link = max(5, int(round(9 * s)) | 1)
+    dil = cv2.dilate(is_peak.astype(np.uint8), np.ones((k_link, k_link), np.uint8))
+    nc, lab_c, stats_c, _ = cv2.connectedComponentsWithStats(dil, connectivity=8)
+
+    min_span = max(4, int(round(4 * s)))
+    half_w = max(2, int(round(2 * s)))
+    curves: list[dict[int, float]] = []
+    for cid in range(1, nc):
+        bx0 = int(stats_c[cid, cv2.CC_STAT_LEFT])
+        by0 = int(stats_c[cid, cv2.CC_STAT_TOP])
+        bw = int(stats_c[cid, cv2.CC_STAT_WIDTH])
+        bh = int(stats_c[cid, cv2.CC_STAT_HEIGHT])
+        if bw < min_span:
+            continue
+        sub_ys, sub_xs = np.nonzero(
+            is_peak[by0 : by0 + bh, bx0 : bx0 + bw] & (lab_c[by0 : by0 + bh, bx0 : bx0 + bw] == cid)
+        )
+        if len(sub_xs) < min_span:
+            continue
+        ys = sub_ys + by0
+        xs = sub_xs + bx0
+        cdict: dict[int, tuple[float, float]] = {}
+        for x, y0 in zip(xs.tolist(), ys.tolist()):
+            val = float(f[y0, x])
+            if x not in cdict or val > cdict[x][1]:
+                # Zero-bounded sub-pixel centroid stops before any hardware 0-flank pixel
+                y_lo = y0
+                while y_lo > max(0, y0 - half_w) and img[y_lo - 1, x] > 0 and f[y_lo - 1, x] > 0.15 * val:
+                    y_lo -= 1
+                y_hi = y0
+                while y_hi < min(h - 1, y0 + half_w) and img[y_hi + 1, x] > 0 and f[y_hi + 1, x] > 0.15 * val:
+                    y_hi += 1
+                wt = f[y_lo : y_hi + 1, x]
+                idx = np.arange(y_lo, y_hi + 1, dtype=np.float32)
+                ysub = float((wt * idx).sum() / max(float(wt.sum()), 1e-6))
+                cdict[x] = (ysub, val)
+        if len(cdict) < min_span:
+            continue
+        xs_s = sorted(cdict.keys())
+        ys_s = np.array([cdict[x][0] for x in xs_s], dtype=np.float64)
+        keep_x: list[int] = []
+        keep_y: list[float] = []
+        for idx_i, x in enumerate(xs_s):
+            lo_i = max(0, idx_i - 2)
+            hi_i = min(len(ys_s), idx_i + 3)
+            if abs(ys_s[idx_i] - float(np.median(ys_s[lo_i:hi_i]))) <= 1.5 * s:
+                keep_x.append(x)
+                keep_y.append(ys_s[idx_i])
+        if len(keep_x) < min_span:
+            continue
+        kx = np.array(keep_x, dtype=np.float64)
+        ky = np.array(keep_y, dtype=np.float64)
+        clean: dict[int, float] = {}
+        for x in keep_x:
+            dx = kx - x
+            near = np.abs(dx) <= 3.0 * s
+            w_g = np.exp(-0.5 * (dx[near] / (1.5 * s)) ** 2)
+            clean[x] = float((ky[near] * w_g).sum() / w_g.sum())
+        curves.append(clean)
+    return curves
+
+
+def _match_laser_curves(
+    curves_l: list[dict[int, float]],
+    curves_r: list[dict[int, float]],
+    calib: StereoCalibration,
+    w: int,
+    h: int,
+    z_min_mm: float = 120.0,
+    z_max_mm: float = 550.0,
+    center_3d: Optional[np.ndarray] = None,
+    plane_n: Optional[np.ndarray] = None,
+    max_radius_mm: float = 125.0,
+) -> np.ndarray:
+    """Match left/right continuous laser curves with per-column 1-to-1 locking into Nx3 mm."""
+    s = w / 800.0
+    min_cols = max(4, int(round(4 * s)))
+    d_lo, d_hi = _raw_disp_bounds(calib, h, z_min_mm + 0.1, z_max_mm - 0.1)
+    min_overlap = 0.30 if center_3d is not None else 0.40
+
+    scored: list[tuple[float, int, int, np.ndarray, np.ndarray]] = []
+    for i, cl in enumerate(curves_l):
+        xs_l = set(cl.keys())
+        for j, cr in enumerate(curves_r):
+            common_x = sorted(xs_l.intersection(cr.keys()))
+            if len(common_x) < min_cols:
+                continue
+            overlap = len(common_x) / float(min(len(xs_l), len(cr)))
+            if overlap < min_overlap:
+                continue
+            uvd = [(float(x), cl[x], cl[x] - cr[x]) for x in common_x]
+            ds = np.array([p[2] for p in uvd], dtype=np.float64)
+            valid_d = (ds >= d_lo) & (ds <= d_hi)
+            if int(valid_d.sum()) < min_cols:
+                continue
+            uvd_valid = [p for p, ok in zip(uvd, valid_d) if ok]
+            xs_valid = np.array([x for x, ok in zip(common_x, valid_d) if ok], dtype=int)
+            ds_valid = ds[valid_d]
+            if len(ds_valid) >= 2 and float(np.median(np.abs(np.diff(ds_valid)))) > 4.0 * s:
+                continue
+            xyz = _triangulate_raw_q(uvd_valid, calib, w, h, z_min_mm, z_max_mm)
+            if len(xyz) != len(uvd_valid) or len(xyz) < min_cols:
+                continue
+            if center_3d is not None and plane_n is not None:
+                rel = xyz - center_3d
+                h_ab = rel @ plane_n
+                rad = np.linalg.norm(rel - np.outer(h_ab, plane_n), axis=1)
+                in_scene = (h_ab >= -10.0) & (h_ab <= 300.0) & (rad <= max_radius_mm + 40.0)
+                if int(in_scene.sum()) < max(min_cols, int(0.45 * len(xyz))):
+                    continue
+                in_ws = (h_ab >= 2.5) & (h_ab <= 300.0) & (rad <= max_radius_mm)
+                if int(in_ws.sum()) < min_cols:
+                    continue
+                xyz_ok = xyz[in_ws]
+                xs_ok = xs_valid[in_ws]
+            else:
+                xyz_ok = xyz
+                xs_ok = xs_valid
+            dist_pen = float(np.median(np.linalg.norm(xyz_ok - center_3d, axis=1))) if center_3d is not None else 0.0
+            score = len(xyz_ok) * (0.5 + overlap) - 0.2 * dist_pen
+            scored.append((score, i, j, xs_ok, xyz_ok))
+
+    scored.sort(key=lambda item: -item[0])
+    used_l_cols: dict[int, set[int]] = {}
+    used_r_cols: dict[int, set[int]] = {}
+    all_xyz: list[np.ndarray] = []
+    for _, i, j, xs_ok, xyz_ok in scored:
+        ul = used_l_cols.setdefault(i, set())
+        ur = used_r_cols.setdefault(j, set())
+        keep_mask = np.array([(int(x) not in ul) and (int(x) not in ur) for x in xs_ok], dtype=bool)
+        if int(keep_mask.sum()) < min_cols:
+            continue
+        for x in xs_ok[keep_mask]:
+            xi = int(x)
+            ul.add(xi)
+            ur.add(xi)
+        all_xyz.append(xyz_ok[keep_mask])
+    return np.vstack(all_xyz) if all_xyz else np.empty((0, 3), dtype=np.float64)
+
+
 def laser_pair_with_markers(
     ir_left: np.ndarray,
     ir_right: np.ndarray,
     calib: StereoCalibration,
-    thresh: int = 20,
+    thresh: int = 30,
     z_min_mm: float = 120.0,
     z_max_mm: float = 550.0,
     rgb_bgr: Optional[np.ndarray] = None,
     rgb_calib: Optional[RgbCalibration] = None,
+    center_3d: Optional[np.ndarray] = None,
+    plane_n: Optional[np.ndarray] = None,
+    max_radius_mm: float = 125.0,
 ):
-    """Extract laser-line 3D points (excluding markers) AND 3D marker centroids."""
-    import cv2
+    """Extract laser-line 3D points (excluding markers) AND 3D marker centroids from hardware-rectified IR."""
     import open3d as o3d
 
     h, w = ir_left.shape[:2]
-    rect_h = int(h * 1.6)
-    map_lx, map_ly, map_rx, map_ry, q_mat, r1 = _get_rectify_maps(calib, w, h, rect_h=rect_h)
+    ml, mask_l = _detect_markers_and_mask(ir_left)
+    mr, mask_r = _detect_markers_and_mask(ir_right)
+    markers_3d = _match_markers_raw(ml, mr, calib, w, h, z_min_mm=z_min_mm, z_max_mm=z_max_mm)
 
-    rect_l = cv2.remap(ir_left, map_lx, map_ly, cv2.INTER_LINEAR)
-    rect_r = cv2.remap(ir_right, map_rx, map_ry, cv2.INTER_LINEAR)
+    curves_l = _extract_laser_curves(ir_left, exclude_mask=mask_l, thresh=float(thresh))
+    curves_r = _extract_laser_curves(ir_right, exclude_mask=mask_r, thresh=float(thresh))
+    xyz = _match_laser_curves(
+        curves_l,
+        curves_r,
+        calib,
+        w,
+        h,
+        z_min_mm=z_min_mm,
+        z_max_mm=z_max_mm,
+        center_3d=center_3d,
+        plane_n=plane_n,
+        max_radius_mm=max_radius_mm,
+    )
 
-    markers_l, mask_l = _detect_markers_and_mask(rect_l)
-    markers_r, mask_r = _detect_markers_and_mask(rect_r)
-
-    # Triangulate stereo markers along vertical epipolar lines (|xl - xr| <= 6.5 px)
-    marker_uvd: list[tuple[float, float, float]] = []
-    for cxl, cyl, areal in markers_l:
-        best = None
-        best_dx = 6.5
-        for cxr, cyr, arear in markers_r:
-            dx = abs(cxl - cxr)
-            disp = cyl - cyr
-            if dx <= best_dx and 20.0 < abs(disp) < float(rect_h):
-                ratio = max(areal, arear) / max(min(areal, arear), 1.0)
-                if ratio <= 2.5:
-                    best_dx = dx
-                    best = disp
-        if best is not None:
-            marker_uvd.append((cxl, cyl, best))
-    markers_3d = _triangulate_uv_disp(marker_uvd, q_mat, z_min_mm, z_max_mm)
-
-    peaks_l = _extract_vertical_peaks(rect_l, thresh=thresh, exclude_mask=mask_l)
-    peaks_r = _extract_vertical_peaks(rect_r, thresh=thresh, exclude_mask=mask_r)
-
-    exact_disps = [
-        float(yl - yr)
-        for x in range(w)
-        if len(peaks_l[x]) > 0 and len(peaks_l[x]) == len(peaks_r[x])
-        for yl, yr in zip(peaks_l[x], peaks_r[x])
-        if 20.0 < abs(yl - yr) < float(rect_h)
-    ]
-    if exact_disps:
-        ref_disp = float(np.median(exact_disps))
-    elif marker_uvd:
-        ref_disp = float(np.median([d[2] for d in marker_uvd]))
-    else:
-        ref_disp = -480.0
-
-    pts_2d_disp: list[tuple[float, float, float]] = []
-    for x in range(w):
-        pl = peaks_l[x]
-        pr = peaks_r[x]
-        if len(pl) == 0 or len(pr) == 0:
-            continue
-        if len(pl) == len(pr):
-            for yl, yr in zip(pl, pr):
-                d = yl - yr
-                if abs(d - ref_disp) <= 80.0 and 20.0 < abs(d) < float(rect_h):
-                    pts_2d_disp.append((float(x), float(yl), float(d)))
-        else:
-            for yl in pl:
-                diffs = yl - pr
-                valid_idx = np.nonzero((np.abs(diffs - ref_disp) <= 60.0) & (np.abs(diffs) > 20.0))[0]
-                if len(valid_idx) >= 1:
-                    best_i = valid_idx[int(np.argmin(np.abs(diffs[valid_idx] - ref_disp)))]
-                    pts_2d_disp.append((float(x), float(yl), float(diffs[best_i])))
-
-    xyz = _triangulate_uv_disp(pts_2d_disp, q_mat, z_min_mm, z_max_mm)
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(xyz)
     if rgb_bgr is not None and rgb_calib is not None and len(xyz) > 0:
+        r1 = _get_r1(calib, w, h)
         pts_left = (r1.T @ xyz.T).T
         pcd.colors = o3d.utility.Vector3dVector(colorize_points_from_rgb(pts_left, rgb_bgr, rgb_calib))
     elif len(xyz) > 0:
@@ -267,7 +496,7 @@ def laser_pair_to_open3d_pcd(
     ir_left: np.ndarray,
     ir_right: np.ndarray,
     calib: StereoCalibration,
-    thresh: int = 20,
+    thresh: int = 30,
     z_min_mm: float = 120.0,
     z_max_mm: float = 550.0,
 ):
@@ -422,6 +651,78 @@ def _align_by_markers_ransac(
     return best_t, best_inliers, best_rmse
 
 
+def _bundle_adjust_laser_frames(
+    frame_markers: list[np.ndarray],
+    init_poses: list[np.ndarray],
+    init_markers: np.ndarray,
+    n_iters: int = 25,
+) -> tuple[np.ndarray, list[np.ndarray], list[float], list[int]]:
+    """Refine global 3D markers and per-frame poses over 360 deg via alternating Kabsch BA."""
+    markers = init_markers.copy()
+    poses = [p.copy() for p in init_poses]
+    if len(markers) < 3 or not frame_markers:
+        return markers, poses, [999.0] * len(frame_markers), [0] * len(frame_markers)
+
+    frame_matches: list[tuple[np.ndarray, np.ndarray]] = []
+    for it in range(n_iters):
+        if it in (0, 5, 10) and len(markers) > 1:
+            merged = []
+            used = np.zeros(len(markers), dtype=bool)
+            for i in range(len(markers)):
+                if used[i]:
+                    continue
+                d = np.linalg.norm(markers - markers[i], axis=1)
+                grp = np.nonzero((~used) & (d <= 6.0))[0]
+                used[grp] = True
+                merged.append(markers[grp].mean(axis=0))
+            markers = np.asarray(merged, dtype=np.float64)
+
+        sums = np.zeros_like(markers)
+        cnts = np.zeros(len(markers), dtype=int)
+        frame_matches = []
+        for m3d, pose in zip(frame_markers, poses):
+            if len(m3d) == 0:
+                frame_matches.append((np.empty(0, dtype=int), np.empty(0, dtype=int)))
+                continue
+            tm = (pose[:3, :3] @ m3d.T).T + pose[:3, 3]
+            dists = np.linalg.norm(tm[:, None, :] - markers[None, :, :], axis=2)
+            nn = np.argmin(dists, axis=1)
+            nd = dists[np.arange(len(tm)), nn]
+            ok = nd <= 2.5
+            oi = np.nonzero(ok)[0]
+            mi = nn[ok]
+            frame_matches.append((oi, mi))
+            for o_idx, m_idx in zip(oi, mi):
+                sums[m_idx] += tm[o_idx]
+                cnts[m_idx] += 1
+
+        valid_m = cnts > 0
+        if np.any(valid_m):
+            markers[valid_m] = sums[valid_m] / cnts[valid_m, None]
+
+        for fi in range(len(poses)):
+            oi, mi = frame_matches[fi]
+            if len(oi) >= 4:
+                poses[fi] = _kabsch_rigid_transform(frame_markers[fi][oi], markers[mi])
+        gauge = np.linalg.inv(poses[0])
+        markers = (gauge[:3, :3] @ markers.T).T + gauge[:3, 3]
+        poses = [gauge @ p for p in poses]
+
+    rmses: list[float] = []
+    inlier_counts: list[int] = []
+    for m3d, pose in zip(frame_markers, poses):
+        if len(m3d) == 0 or len(markers) == 0:
+            rmses.append(999.0)
+            inlier_counts.append(0)
+            continue
+        tm = (pose[:3, :3] @ m3d.T).T + pose[:3, 3]
+        nd = np.linalg.norm(tm[:, None, :] - markers[None, :, :], axis=2).min(axis=1)
+        inl = nd[nd <= 2.5]
+        inlier_counts.append(int(len(inl)))
+        rmses.append(float(np.sqrt(np.mean(inl**2))) if len(inl) > 0 else 999.0)
+    return markers, poses, rmses, inlier_counts
+
+
 class IncrementalFuser:
     """Streaming multi-frame 3D fuser supporting unlimited-duration full-field and laser scans."""
 
@@ -453,6 +754,10 @@ class IncrementalFuser:
         self.keyframes: list[tuple[object, np.ndarray]] = []
         self.frame_count = 0
         self.accepted_count = 0
+        self._plane_c: Optional[np.ndarray] = None
+        self._plane_n: Optional[np.ndarray] = None
+        self._workspace_radius: float = 125.0
+        self._laser_frames: list[tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]] = []
 
     def _merge_markers(self, transformed_markers: np.ndarray, merge_dist_mm: float = 4.0) -> None:
         if len(transformed_markers) == 0:
@@ -465,79 +770,76 @@ class IncrementalFuser:
         if len(novel) > 0:
             self.global_markers = np.vstack((self.global_markers, novel))
 
-    def add_frame(self, a: np.ndarray, b: np.ndarray, rgb_bgr: Optional[np.ndarray] = None) -> tuple[int, int, float, float, bool]:
-        """Process and fuse one frame; returns (frame_idx, frame_pts, fitness, rmse, accepted)."""
+    def _add_laser_frame(
+        self, a: np.ndarray, b: np.ndarray, rgb_bgr: Optional[np.ndarray], idx: int
+    ) -> tuple[int, int, float, float, bool]:
         import open3d as o3d
 
-        idx = self.frame_count
-        self.frame_count += 1
-        markers_3d = np.empty((0, 3), dtype=np.float64)
+        h, w = a.shape[:2]
+        ml, mask_l = _detect_markers_and_mask(a)
+        mr, mask_r = _detect_markers_and_mask(b)
+        markers_3d = _match_markers_raw(ml, mr, self.calib, w, h, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm)
 
-        if self.mode == "laser":
-            pcd, markers_3d = laser_pair_with_markers(
-                a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm,
-                rgb_bgr=rgb_bgr, rgb_calib=self.rgb_calib,
-            )
-        else:
-            pcd = depth_to_open3d_pcd(
-                a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm,
-                rgb_bgr=rgb_bgr, rgb_calib=self.rgb_calib,
-            )
-
-        if self.remove_plane and self.mode != "laser" and len(pcd.points) >= 300:
-            pcd = remove_turntable_plane(pcd)
-
-        # In full-field mode, strip small isolated clusters (e.g. turntable markers) before ICP
-        if self.mode != "laser" and len(pcd.points) >= 150:
-            labels = np.array(pcd.cluster_dbscan(eps=10.0, min_points=10))
-            valid_labels = labels[labels >= 0]
-            if len(valid_labels) > 0:
-                counts = np.bincount(valid_labels)
-                keep_ids = set(np.nonzero(counts >= max(80, int(0.15 * len(pcd.points))))[0].tolist())
-                if keep_ids:
-                    keep_idx = np.nonzero(np.isin(labels, list(keep_ids)))[0]
-                    pcd = pcd.select_by_index(keep_idx)
-
-        if self.mode == "laser":
-            flood_lit = float(np.percentile(a, 75)) > 12.0
-            aligned = None
-            if len(markers_3d) >= 3:
-                if len(self.global_markers) == 0:
-                    self.global_markers = markers_3d.copy()
-                else:
-                    aligned = _align_by_markers_ransac(markers_3d, self.global_markers, init_transform=self.prev_transform)
-
-            # On bright flood-LED flash frames, only update marker pose and skip noisy lit-scene peaks
-            if flood_lit and len(markers_3d) >= 4:
-                if aligned is not None:
-                    t_new, n_inliers, rmse = aligned
-                    fitness = n_inliers / float(len(markers_3d))
-                    self.prev_transform = t_new
-                    if fitness >= 0.45 and rmse <= 2.5:
-                        t_markers = (t_new[:3, :3] @ markers_3d.T).T + t_new[:3, 3]
+        # Rigid pose via 3D marker tracking (never silently reuse stale pose when markers fail)
+        if len(markers_3d) >= 4:
+            if len(self.global_markers) == 0:
+                self.global_markers = markers_3d.copy()
+                t_use = np.eye(4, dtype=np.float64)
+                fitness, rmse, n_inliers = 1.0, 0.0, len(markers_3d)
+                plane_c = markers_3d.mean(axis=0)
+                _, _, vh = np.linalg.svd(markers_3d - plane_c)
+                plane_n = vh[-1]
+                if float(np.dot(plane_n, -plane_c)) < 0.0:
+                    plane_n = -plane_n
+                self._plane_c = plane_c
+                self._plane_n = plane_n
+                self._workspace_radius = min(
+                    75.0,
+                    max(60.0, float(np.percentile(np.linalg.norm(markers_3d - plane_c, axis=1), 70))),
+                )
+            else:
+                aligned = _align_by_markers_ransac(
+                    markers_3d, self.global_markers, init_transform=self.prev_transform, inlier_thresh_mm=2.5
+                )
+                if aligned is None:
+                    return idx, 0, 0.0, 0.0, False
+                t_use, n_inliers, rmse = aligned
+                delta = np.linalg.inv(self.prev_transform) @ t_use
+                cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
+                step_deg = float(np.degrees(np.arccos(cos_ang)))
+                strong_reloc = n_inliers >= max(6, int(0.5 * len(markers_3d))) and rmse <= 1.2
+                if rmse > 2.0 or (step_deg > 15.0 and not strong_reloc):
+                    return idx, 0, 0.0, float(rmse), False
+                fitness = n_inliers / float(len(markers_3d))
+                if n_inliers >= max(5, int(0.5 * len(markers_3d))) and rmse <= 1.2:
+                    near_mask = markers_3d[:, 2] <= 370.0
+                    if near_mask.any():
+                        t_markers = (t_use[:3, :3] @ markers_3d[near_mask].T).T + t_use[:3, 3]
                         self._merge_markers(t_markers)
-                    self.accepted_count += 1
-                    return idx, 0, float(fitness), float(rmse), True
-                if len(self.global_markers) > 0 and self.accepted_count == 0:
-                    self.accepted_count += 1
-                    return idx, 0, 1.0, 0.0, True
-                return idx, 0, 0.0, 0.0, False
-
+        elif len(self.global_markers) >= 4:
+            return idx, 0, 0.0, 0.0, False
+        else:
+            # Markerless ICP fallback only before global_markers is ever initialized
+            curves_l = _extract_laser_curves(a, exclude_mask=mask_l)
+            curves_r = _extract_laser_curves(b, exclude_mask=mask_r)
+            local_xyz = _match_laser_curves(
+                curves_l, curves_r, self.calib, w, h, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm
+            )
+            if len(local_xyz) < 20:
+                return idx, len(local_xyz), 0.0, 0.0, False
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(local_xyz)
+            pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
             if len(pcd.points) < 20:
                 return idx, len(pcd.points), 0.0, 0.0, False
-
+            if rgb_bgr is not None and self.rgb_calib is not None:
+                pts_left = (_get_r1(self.calib, w, h).T @ np.asarray(pcd.points).T).T
+                pcd.colors = o3d.utility.Vector3dVector(colorize_points_from_rgb(pts_left, rgb_bgr, self.rgb_calib))
+            else:
+                pcd.paint_uniform_color([0.2, 0.7, 1.0])
             pcd_ds = pcd.voxel_down_sample(voxel_size=self.voxel_size)
-            if aligned is not None:
-                t_new, n_inliers, rmse = aligned
-                fitness = n_inliers / float(max(len(markers_3d), 1))
-                if fitness >= 0.45 and rmse <= 2.5:
-                    t_markers = (t_new[:3, :3] @ markers_3d.T).T + t_new[:3, 3]
-                    self._merge_markers(t_markers)
-            elif len(self.global_markers) >= 3 and not flood_lit:
-                t_new = self.prev_transform
-                fitness, rmse = 1.0, 0.0
-            elif len(self.global_pcd.points) == 0:
-                t_new = np.eye(4, dtype=np.float64)
+            if len(self.global_pcd.points) == 0:
+                t_use = np.eye(4, dtype=np.float64)
                 fitness, rmse = 1.0, 0.0
             else:
                 target_ds = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size)
@@ -559,16 +861,98 @@ class IncrementalFuser:
                 )
                 if reg_f.fitness < 0.25:
                     return idx, len(pcd_ds.points), float(reg_f.fitness), float(reg_f.inlier_rmse), False
-                t_new = reg_f.transformation
+                t_use = reg_f.transformation
                 fitness = float(reg_f.fitness)
                 rmse = float(reg_f.inlier_rmse)
-
-            self.prev_transform = t_new
-            pcd_ds.transform(t_new)
+            self.prev_transform = t_use
+            pcd_ds.transform(t_use)
             self.global_pcd += pcd_ds
             self.global_pcd = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
             self.accepted_count += 1
             return idx, len(pcd_ds.points), float(fitness), float(rmse), True
+
+        flood_lit = float(np.percentile(a, 75)) > 25.0
+        local_xyz = np.empty((0, 3), dtype=np.float64)
+        local_cols: Optional[np.ndarray] = None
+        if not flood_lit:
+            c_cam = n_cam = None
+            if self._plane_c is not None and self._plane_n is not None:
+                t_inv = np.linalg.inv(t_use)
+                c_cam = t_inv[:3, :3] @ self._plane_c + t_inv[:3, 3]
+                n_cam = t_inv[:3, :3] @ self._plane_n
+            curves_l = _extract_laser_curves(a, exclude_mask=mask_l)
+            curves_r = _extract_laser_curves(b, exclude_mask=mask_r)
+            local_xyz = _match_laser_curves(
+                curves_l,
+                curves_r,
+                self.calib,
+                w,
+                h,
+                z_min_mm=self.z_min_mm,
+                z_max_mm=self.z_max_mm,
+                center_3d=c_cam,
+                plane_n=n_cam,
+                max_radius_mm=self._workspace_radius,
+            )
+
+        self.prev_transform = t_use
+        if len(local_xyz) > 0:
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(local_xyz)
+            if len(local_xyz) > 20:
+                pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+                local_xyz = np.asarray(pcd.points, dtype=np.float64)
+            if len(local_xyz) > 0 and rgb_bgr is not None and self.rgb_calib is not None:
+                pts_left = (_get_r1(self.calib, w, h).T @ local_xyz.T).T
+                local_cols = np.asarray(colorize_points_from_rgb(pts_left, rgb_bgr, self.rgb_calib), dtype=np.float64)
+                pcd.colors = o3d.utility.Vector3dVector(local_cols)
+            elif len(local_xyz) > 0:
+                pcd.paint_uniform_color([0.2, 0.7, 1.0])
+            self._laser_frames.append((markers_3d, local_xyz, local_cols, t_use.copy()))
+            if len(local_xyz) > 0:
+                pcd_ds = pcd.voxel_down_sample(voxel_size=self.voxel_size)
+                pcd_ds.transform(t_use)
+                self.global_pcd += pcd_ds
+                self.accepted_count += 1
+                if self.accepted_count % 15 == 0:
+                    self.global_pcd = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
+                return idx, len(pcd_ds.points), float(fitness), float(rmse), True
+            return idx, 0, float(fitness), float(rmse), False
+
+        self._laser_frames.append((markers_3d, local_xyz, local_cols, t_use.copy()))
+        if flood_lit:
+            self.accepted_count += 1
+            return idx, 0, float(fitness), float(rmse), True
+        return idx, 0, float(fitness), float(rmse), False
+
+    def add_frame(self, a: np.ndarray, b: np.ndarray, rgb_bgr: Optional[np.ndarray] = None) -> tuple[int, int, float, float, bool]:
+        """Process and fuse one frame; returns (frame_idx, frame_pts, fitness, rmse, accepted)."""
+        import open3d as o3d
+
+        idx = self.frame_count
+        self.frame_count += 1
+        if self.mode == "laser":
+            return self._add_laser_frame(a, b, rgb_bgr, idx)
+
+        markers_3d = np.empty((0, 3), dtype=np.float64)
+        pcd = depth_to_open3d_pcd(
+            a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm,
+            rgb_bgr=rgb_bgr, rgb_calib=self.rgb_calib,
+        )
+
+        if self.remove_plane and len(pcd.points) >= 300:
+            pcd = remove_turntable_plane(pcd)
+
+        # In full-field mode, strip small isolated clusters (e.g. turntable markers) before ICP
+        if len(pcd.points) >= 150:
+            labels = np.array(pcd.cluster_dbscan(eps=10.0, min_points=10))
+            valid_labels = labels[labels >= 0]
+            if len(valid_labels) > 0:
+                counts = np.bincount(valid_labels)
+                keep_ids = set(np.nonzero(counts >= max(80, int(0.15 * len(pcd.points))))[0].tolist())
+                if keep_ids:
+                    keep_idx = np.nonzero(np.isin(labels, list(keep_ids)))[0]
+                    pcd = pcd.select_by_index(keep_idx)
 
         if len(pcd.points) < 150:
             return idx, len(pcd.points), 0.0, 0.0, False
@@ -635,22 +1019,203 @@ class IncrementalFuser:
 
         return idx, len(pcd_ds.points), float(reg_fine.fitness), float(reg_fine.inlier_rmse), accepted
 
+    def _finalize_laser(self):
+        """Run 360-deg marker bundle adjustment, re-fuse laser points, and orient normals toward cameras."""
+        import open3d as o3d
+
+        if len(self._laser_frames) >= 2 and len(self.global_markers) >= 4:
+            frame_markers = [rec[0] for rec in self._laser_frames]
+            init_poses = [rec[3] for rec in self._laser_frames]
+            merged_m, poses, rmses, inlier_counts = _bundle_adjust_laser_frames(
+                frame_markers, init_poses, self.global_markers
+            )
+            self.global_markers = merged_m
+
+            # Fit exact 360-deg turntable plane & center from bundle-adjusted markers
+            g_plane_c = merged_m.mean(axis=0)
+            _, _, g_vh = np.linalg.svd(merged_m - g_plane_c, full_matrices=False)
+            g_plane_n = g_vh[-1]
+            if float(np.dot(g_plane_n, -g_plane_c)) < 0.0:
+                g_plane_n = -g_plane_n
+            g_inl = merged_m[np.abs((merged_m - g_plane_c) @ g_plane_n) <= 3.0]
+            if len(g_inl) >= 6:
+                g_plane_c = g_inl.mean(axis=0)
+                _, _, g_vh2 = np.linalg.svd(g_inl - g_plane_c, full_matrices=False)
+                g_plane_n = g_vh2[-1]
+                if float(np.dot(g_plane_n, -g_plane_c)) < 0.0:
+                    g_plane_n = -g_plane_n
+            g_ws_rad = (
+                min(72.0, max(58.0, float(np.percentile(np.linalg.norm(g_inl - g_plane_c, axis=1), 70))))
+                if len(g_inl) >= 6
+                else 70.0
+            )
+
+            all_pts_raw: list[np.ndarray] = []
+            all_views_raw: list[np.ndarray] = []
+            all_cols_raw: list[np.ndarray] = []
+            n_nonempty = sum(1 for rec in self._laser_frames if len(rec[1]) > 0)
+            n_strict = sum(
+                1 for (_, l_xyz, _, _), rmse, nin in zip(self._laser_frames, rmses, inlier_counts)
+                if len(l_xyz) > 0 and nin >= 4 and rmse <= 1.0
+            )
+            min_inliers, max_rmse = (4, 1.0) if (n_strict >= 40 and n_strict >= int(0.7 * n_nonempty)) else (4, 1.4)
+            for (_, l_xyz, l_cols, _), pose, rmse, nin in zip(self._laser_frames, poses, rmses, inlier_counts):
+                if len(l_xyz) == 0 or nin < min_inliers or rmse > max_rmse:
+                    continue
+                pts_w = (pose[:3, :3] @ l_xyz.T).T + pose[:3, 3]
+                rel_w = pts_w - g_plane_c
+                h_w = rel_w @ g_plane_n
+                keep_h = (h_w >= 3.5) & (h_w <= 280.0)
+                if not keep_h.any():
+                    continue
+                pts_w = pts_w[keep_h]
+                all_pts_raw.append(pts_w)
+                view_vec = pose[:3, 3][None, :] - pts_w
+                vnorm = np.linalg.norm(view_vec, axis=1, keepdims=True)
+                all_views_raw.append(view_vec / np.maximum(vnorm, 1e-8))
+                if l_cols is not None and len(l_cols) == len(keep_h):
+                    all_cols_raw.append(l_cols[keep_h])
+                else:
+                    all_cols_raw.append(np.tile(np.array([[0.2, 0.7, 1.0]]), (len(pts_w), 1)))
+
+            if not all_pts_raw:
+                return None
+
+            pts_cat = np.vstack(all_pts_raw)
+            views_cat = np.vstack(all_views_raw)
+            cols_cat = np.vstack(all_cols_raw) if len(all_cols_raw) == len(all_pts_raw) else None
+
+            # Pass 1: crop around marker plane center to locate the bust centroid without backdrop
+            rel_cat = pts_cat - g_plane_c
+            h_cat = rel_cat @ g_plane_n
+            rad_cat = np.linalg.norm(rel_cat - np.outer(h_cat, g_plane_n), axis=1)
+            keep_w = rad_cat <= g_ws_rad
+
+            # Re-center radial crop on the inner bust cluster so off-center markers never clip one side
+            if keep_w.sum() >= 300 and len(self._laser_frames) >= 40:
+                p1 = o3d.geometry.PointCloud()
+                p1.points = o3d.utility.Vector3dVector(pts_cat[keep_w])
+                p1 = p1.voxel_down_sample(voxel_size=max(0.5, self.voxel_size))
+                lbl1 = np.array(p1.cluster_dbscan(eps=8.0, min_points=15))
+                vl1 = lbl1[lbl1 >= 0]
+                if len(vl1) > 0:
+                    cnt1 = np.bincount(vl1)
+                    lg1 = int(np.argmax(cnt1))
+                    cands1 = np.nonzero(cnt1 >= min(300, int(cnt1[lg1])))[0]
+                    pts1 = np.asarray(p1.points)
+                    best1, best_sc1 = lg1, -1.0
+                    for cid in cands1.tolist():
+                        cp = pts1[lbl1 == cid]
+                        crel = cp - g_plane_c
+                        ch = crel @ g_plane_n
+                        crad = float(np.median(np.linalg.norm(crel - np.outer(ch, g_plane_n), axis=1)))
+                        sc = float(cnt1[cid]) / (1.0 + (crad / 30.0) ** 3)
+                        if sc > best_sc1:
+                            best_sc1, best1 = sc, cid
+                    bust_c = pts1[lbl1 == best1].mean(axis=0)
+                    rel_b = pts_cat - bust_c
+                    hb = rel_b @ g_plane_n
+                    rad_b = np.linalg.norm(rel_b - np.outer(hb, g_plane_n), axis=1)
+                    keep_w = (rad_b <= 55.0) & (rad_cat <= 85.0)
+
+            if not keep_w.any():
+                return None
+
+            pts_cat = pts_cat[keep_w]
+            views_cat = views_cat[keep_w]
+            cols_cat = cols_cat[keep_w] if cols_cat is not None else np.tile(np.array([[0.2, 0.7, 1.0]]), (len(pts_cat), 1))
+
+            if len(pts_cat) > 0:
+                raw_pcd = o3d.geometry.PointCloud()
+                raw_pcd.points = o3d.utility.Vector3dVector(pts_cat)
+                raw_pcd.colors = o3d.utility.Vector3dVector(cols_cat)
+
+                pcd = raw_pcd.voxel_down_sample(voxel_size=self.voxel_size)
+                if len(pcd.points) > 50:
+                    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=1.5)
+                    if len(pcd.points) > 100:
+                        pcd_rad, _ = pcd.remove_radius_outlier(nb_points=6, radius=2.5)
+                        if len(pcd_rad.points) >= int(0.5 * len(pcd.points)):
+                            pcd = pcd_rad
+                    labels = np.array(pcd.cluster_dbscan(eps=8.0, min_points=15))
+                    valid_labels = labels[labels >= 0]
+                    if len(valid_labels) > 0:
+                        counts = np.bincount(valid_labels)
+                        largest_id = int(np.argmax(counts))
+                        pts_arr = np.asarray(pcd.points)
+                        min_cand = min(300, int(counts[largest_id]))
+                        cands = np.nonzero(counts >= min_cand)[0]
+                        if len(cands) > 1 and len(self._laser_frames) >= 40:
+                            best_id, best_score = largest_id, -1.0
+                            for cid in cands.tolist():
+                                c_pts = pts_arr[labels == cid]
+                                c_rel = c_pts - g_plane_c
+                                c_h = c_rel @ g_plane_n
+                                c_rad = float(np.median(np.linalg.norm(c_rel - np.outer(c_h, g_plane_n), axis=1)))
+                                sc = float(counts[cid]) / (1.0 + (c_rad / 30.0) ** 3)
+                                if sc > best_score:
+                                    best_score, best_id = sc, cid
+                            pcd = pcd.select_by_index(np.nonzero(labels == best_id)[0])
+                        elif len(self._laser_frames) >= 40 or int(counts[largest_id]) >= int(0.70 * len(pcd.points)):
+                            pcd = pcd.select_by_index(np.nonzero(labels == largest_id)[0])
+                        else:
+                            keep_ids = np.nonzero(counts >= max(50, int(0.15 * len(pcd.points))))[0]
+                            if len(keep_ids) > 0:
+                                pcd = pcd.select_by_index(np.nonzero(np.isin(labels, keep_ids))[0])
+                if len(pcd.points) >= 10:
+                    pcd.estimate_normals(
+                        o3d.geometry.KDTreeSearchParamHybrid(radius=max(2.6, self.voxel_size * 8.0), max_nn=40)
+                    )
+                    raw_tree = o3d.geometry.KDTreeFlann(raw_pcd)
+                    pcd_pts = np.asarray(pcd.points)
+                    nrms = np.asarray(pcd.normals).copy()
+                    k_view = min(10, len(views_cat))
+                    for pi in range(len(pcd_pts)):
+                        _, nn_i, _ = raw_tree.search_knn_vector_3d(pcd_pts[pi], k_view)
+                        mean_v = views_cat[nn_i].mean(axis=0)
+                        if float(np.dot(nrms[pi], mean_v)) < 0.0:
+                            nrms[pi] = -nrms[pi]
+                    pcd_tree = o3d.geometry.KDTreeFlann(pcd)
+                    k_cons = min(15, len(pcd_pts))
+                    nrms_out = nrms.copy()
+                    for pi in range(len(pcd_pts)):
+                        _, nn_c, _ = pcd_tree.search_knn_vector_3d(pcd_pts[pi], k_cons)
+                        if float(np.dot(nrms[pi], nrms[nn_c].mean(axis=0))) < 0.0:
+                            nrms_out[pi] = -nrms[pi]
+                    pcd.normals = o3d.utility.Vector3dVector(nrms_out)
+                self.global_pcd = pcd
+                return pcd
+
+        pcd = self.global_pcd
+        if len(pcd.points) > 50:
+            pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=1.8)
+            labels = np.array(pcd.cluster_dbscan(eps=5.0, min_points=15))
+            valid_labels = labels[labels >= 0]
+            if len(valid_labels) > 0:
+                largest_id = int(np.argmax(np.bincount(valid_labels)))
+                pcd = pcd.select_by_index(np.nonzero(labels == largest_id)[0])
+            pcd.estimate_normals(
+                o3d.geometry.KDTreeSearchParamHybrid(radius=max(2.0, self.voxel_size * 6.0), max_nn=30)
+            )
+            pcd.orient_normals_consistent_tangent_plane(15)
+        return pcd
+
     def finalize(self):
         """Strip outliers and marker clusters, then orient normals outward from object center."""
         import open3d as o3d
 
+        if self.mode == "laser":
+            return self._finalize_laser()
+
         pcd = self.global_pcd
         if len(pcd.points) > 50:
             pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
-            if self.mode != "laser":
-                if self.rgb_calib is None and pcd.has_colors():
-                    cols = np.asarray(pcd.colors)
-                    non_marker = np.nonzero(cols.mean(axis=1) < 0.82)[0]
-                    if len(non_marker) > 100:
-                        pcd = pcd.select_by_index(non_marker)
-                labels = np.array(pcd.cluster_dbscan(eps=4.0, min_points=20))
-            else:
-                labels = np.array(pcd.cluster_dbscan(eps=15.0, min_points=10))
+            if self.rgb_calib is None and pcd.has_colors():
+                cols = np.asarray(pcd.colors)
+                non_marker = np.nonzero(cols.mean(axis=1) < 0.82)[0]
+                if len(non_marker) > 100:
+                    pcd = pcd.select_by_index(non_marker)
+            labels = np.array(pcd.cluster_dbscan(eps=4.0, min_points=20))
             valid_labels = labels[labels >= 0]
             if len(valid_labels) > 0:
                 largest_id = int(np.argmax(np.bincount(valid_labels)))
@@ -705,6 +1270,17 @@ def build_poisson_mesh(pcd, depth: int = 9, density_quantile: float = 0.01, max_
         far = np.array([pcd_tree.search_knn_vector_3d(v, 1)[2][0] > max_d2 for v in mv])
         remove_mask |= far
     mesh.remove_vertices_by_mask(remove_mask)
+    if len(mesh.triangles) > 0:
+        mesh.remove_non_manifold_edges()
+        mesh.remove_degenerate_triangles()
+        mesh.remove_duplicated_triangles()
+        tri_clusters, cluster_n_tris, _ = mesh.cluster_connected_triangles()
+        tri_clusters = np.asarray(tri_clusters)
+        cluster_n_tris = np.asarray(cluster_n_tris)
+        if len(cluster_n_tris) > 1:
+            largest_c = int(np.argmax(cluster_n_tris))
+            mesh.remove_triangles_by_mask(tri_clusters != largest_c)
+            mesh.remove_unreferenced_vertices()
     if smooth_iters > 0 and len(mesh.triangles) > 0:
         mesh = mesh.filter_smooth_taubin(number_of_iterations=smooth_iters)
     mesh.compute_vertex_normals()
