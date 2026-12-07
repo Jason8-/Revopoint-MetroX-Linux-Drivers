@@ -225,11 +225,11 @@ def laser_pair_with_markers(
         if 20.0 < abs(yl - yr) < float(rect_h)
     ]
     if exact_disps:
-        ref_abs_disp = float(np.median(np.abs(exact_disps)))
+        ref_disp = float(np.median(exact_disps))
     elif marker_uvd:
-        ref_abs_disp = float(np.median([abs(d[2]) for d in marker_uvd]))
+        ref_disp = float(np.median([d[2] for d in marker_uvd]))
     else:
-        ref_abs_disp = 480.0
+        ref_disp = -480.0
 
     pts_2d_disp: list[tuple[float, float, float]] = []
     for x in range(w):
@@ -240,14 +240,14 @@ def laser_pair_with_markers(
         if len(pl) == len(pr):
             for yl, yr in zip(pl, pr):
                 d = yl - yr
-                if 20.0 < abs(d) < float(rect_h):
+                if abs(d - ref_disp) <= 80.0 and 20.0 < abs(d) < float(rect_h):
                     pts_2d_disp.append((float(x), float(yl), float(d)))
         else:
             for yl in pl:
                 diffs = yl - pr
-                valid_idx = np.nonzero((np.abs(diffs) > 20.0) & (np.abs(diffs) < float(rect_h)))[0]
+                valid_idx = np.nonzero((np.abs(diffs - ref_disp) <= 60.0) & (np.abs(diffs) > 20.0))[0]
                 if len(valid_idx) >= 1:
-                    best_i = valid_idx[int(np.argmin(np.abs(np.abs(diffs[valid_idx]) - ref_abs_disp)))]
+                    best_i = valid_idx[int(np.argmin(np.abs(diffs[valid_idx] - ref_disp)))]
                     pts_2d_disp.append((float(x), float(yl), float(diffs[best_i])))
 
     xyz = _triangulate_uv_disp(pts_2d_disp, q_mat, z_min_mm, z_max_mm)
@@ -327,15 +327,26 @@ def _align_by_markers_ransac(
 
     # 1. Fast hypothesis from previous frame transform (continuous tracking)
     if init_transform is not None:
-        mask, nn_idx, _ = score_transform(init_transform)
-        if int(mask.sum()) >= 3:
-            refined = _kabsch_rigid_transform(src_markers[mask], ref_markers[nn_idx[mask]])
-            mask2, _, rmse2 = score_transform(refined)
-            n_in = int(mask2.sum())
-            if n_in >= 3:
-                best_t, best_inliers, best_rmse = refined, n_in, rmse2
-                if n_in >= min(len(src_markers) - 1, 6) and rmse2 < 1.5:
-                    return best_t, best_inliers, best_rmse
+        for thresh_try in (inlier_thresh_mm, max(inlier_thresh_mm, 12.0)):
+            transformed = (init_transform[:3, :3] @ src_markers.T).T + init_transform[:3, 3]
+            dists = np.linalg.norm(transformed[:, None, :] - ref_markers[None, :, :], axis=2)
+            nn_idx = np.argmin(dists, axis=1)
+            nn_dist = dists[np.arange(len(src_markers)), nn_idx]
+            mask = nn_dist <= thresh_try
+            if int(mask.sum()) >= 3:
+                refined = _kabsch_rigid_transform(src_markers[mask], ref_markers[nn_idx[mask]])
+                mask2, nn_idx2, rmse2 = score_transform(refined)
+                n_in = int(mask2.sum())
+                if n_in >= 3:
+                    # One extra Kabsch polish on the strict inliers
+                    refined2 = _kabsch_rigid_transform(src_markers[mask2], ref_markers[nn_idx2[mask2]])
+                    mask3, _, rmse3 = score_transform(refined2)
+                    if int(mask3.sum()) >= n_in:
+                        refined, n_in, rmse2 = refined2, int(mask3.sum()), rmse3
+                    if n_in > best_inliers or (n_in == best_inliers and rmse2 < best_rmse):
+                        best_t, best_inliers, best_rmse = refined, n_in, rmse2
+                    if n_in >= max(4, int(0.55 * len(src_markers))) and rmse2 < 2.0:
+                        return best_t, best_inliers, best_rmse
 
     # 2. Triangle-congruence RANSAC over 3-marker combinations
     src_d = np.linalg.norm(src_markers[:, None, :] - src_markers[None, :, :], axis=2)
@@ -398,14 +409,15 @@ def _align_by_markers_ransac(
                                 if n_in2 > best_inliers or (n_in2 == best_inliers and rmse2 < best_rmse):
                                     best_t, best_inliers, best_rmse = t_ref, n_in2, rmse2
                 checked += 1
-                if checked >= 80 and best_inliers >= 4:
+                if checked >= 120 and best_inliers >= max(5, int(0.55 * n_src)):
                     break
-            if checked >= 80 and best_inliers >= 4:
+            if checked >= 120 and best_inliers >= max(5, int(0.55 * n_src)):
                 break
-        if checked >= 80 and best_inliers >= 4:
+        if checked >= 120 and best_inliers >= max(5, int(0.55 * n_src)):
             break
 
-    if best_t is None or best_inliers < 3:
+    min_req = max(3, int(0.4 * min(n_src, n_ref)))
+    if best_t is None or best_inliers < min_req:
         return None
     return best_t, best_inliers, best_rmse
 
@@ -486,31 +498,48 @@ class IncrementalFuser:
                     keep_idx = np.nonzero(np.isin(labels, list(keep_ids)))[0]
                     pcd = pcd.select_by_index(keep_idx)
 
-        min_pts = 20 if self.mode == "laser" else 150
-        if len(pcd.points) < min_pts:
-            return idx, len(pcd.points), 0.0, 0.0, False
-
-        pcd_ds = pcd.voxel_down_sample(voxel_size=self.voxel_size)
-
-        if len(self.global_pcd.points) == 0:
-            if self.mode != "laser":
-                pcd_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
-                self.keyframes.append((o3d.geometry.PointCloud(pcd_ds), np.eye(4, dtype=np.float64)))
-                self.last_kf_transform = np.eye(4, dtype=np.float64)
-            self.global_pcd += pcd_ds
-            self._merge_markers(markers_3d)
-            self.accepted_count += 1
-            return idx, len(pcd_ds.points), 1.0, 0.0, True
-
         if self.mode == "laser":
+            flood_lit = float(np.percentile(a, 75)) > 12.0
             aligned = None
-            if len(markers_3d) >= 3 and len(self.global_markers) >= 3:
-                aligned = _align_by_markers_ransac(markers_3d, self.global_markers, init_transform=self.prev_transform)
+            if len(markers_3d) >= 3:
+                if len(self.global_markers) == 0:
+                    self.global_markers = markers_3d.copy()
+                else:
+                    aligned = _align_by_markers_ransac(markers_3d, self.global_markers, init_transform=self.prev_transform)
+
+            # On bright flood-LED flash frames, only update marker pose and skip noisy lit-scene peaks
+            if flood_lit and len(markers_3d) >= 4:
+                if aligned is not None:
+                    t_new, n_inliers, rmse = aligned
+                    fitness = n_inliers / float(len(markers_3d))
+                    self.prev_transform = t_new
+                    if fitness >= 0.45 and rmse <= 2.5:
+                        t_markers = (t_new[:3, :3] @ markers_3d.T).T + t_new[:3, 3]
+                        self._merge_markers(t_markers)
+                    self.accepted_count += 1
+                    return idx, 0, float(fitness), float(rmse), True
+                if len(self.global_markers) > 0 and self.accepted_count == 0:
+                    self.accepted_count += 1
+                    return idx, 0, 1.0, 0.0, True
+                return idx, 0, 0.0, 0.0, False
+
+            if len(pcd.points) < 20:
+                return idx, len(pcd.points), 0.0, 0.0, False
+
+            pcd_ds = pcd.voxel_down_sample(voxel_size=self.voxel_size)
             if aligned is not None:
                 t_new, n_inliers, rmse = aligned
                 fitness = n_inliers / float(max(len(markers_3d), 1))
+                if fitness >= 0.45 and rmse <= 2.5:
+                    t_markers = (t_new[:3, :3] @ markers_3d.T).T + t_new[:3, 3]
+                    self._merge_markers(t_markers)
+            elif len(self.global_markers) >= 3 and not flood_lit:
+                t_new = self.prev_transform
+                fitness, rmse = 1.0, 0.0
+            elif len(self.global_pcd.points) == 0:
+                t_new = np.eye(4, dtype=np.float64)
+                fitness, rmse = 1.0, 0.0
             else:
-                # Fallback to Point-to-Point ICP against accumulated laser cloud when < 3 markers visible
                 target_ds = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size)
                 reg_c = o3d.pipelines.registration.registration_icp(
                     pcd_ds,
@@ -538,11 +567,22 @@ class IncrementalFuser:
             pcd_ds.transform(t_new)
             self.global_pcd += pcd_ds
             self.global_pcd = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
-            if len(markers_3d) > 0:
-                t_markers = (t_new[:3, :3] @ markers_3d.T).T + t_new[:3, 3]
-                self._merge_markers(t_markers)
             self.accepted_count += 1
             return idx, len(pcd_ds.points), float(fitness), float(rmse), True
+
+        if len(pcd.points) < 150:
+            return idx, len(pcd.points), 0.0, 0.0, False
+
+        pcd_ds = pcd.voxel_down_sample(voxel_size=self.voxel_size)
+
+        if len(self.global_pcd.points) == 0:
+            pcd_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
+            self.keyframes.append((o3d.geometry.PointCloud(pcd_ds), np.eye(4, dtype=np.float64)))
+            self.last_kf_transform = np.eye(4, dtype=np.float64)
+            self.global_pcd += pcd_ds
+            self._merge_markers(markers_3d)
+            self.accepted_count += 1
+            return idx, len(pcd_ds.points), 1.0, 0.0, True
 
         pcd_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
         target_ds = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size)
