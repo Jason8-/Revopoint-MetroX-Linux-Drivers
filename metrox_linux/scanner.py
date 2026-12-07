@@ -389,7 +389,7 @@ class IncrementalFuser:
         self,
         calib: StereoCalibration,
         voxel_size: float = 0.8,
-        min_fitness: float = 0.35,
+        min_fitness: float = 0.65,
         z_min_mm: float = 120.0,
         z_max_mm: float = 550.0,
         remove_plane: bool = True,
@@ -436,6 +436,17 @@ class IncrementalFuser:
 
         if self.remove_plane and self.mode != "laser" and len(pcd.points) >= 300:
             pcd = remove_turntable_plane(pcd)
+
+        # In full-field mode, strip small isolated clusters (e.g. turntable markers) before ICP
+        if self.mode != "laser" and len(pcd.points) >= 150:
+            labels = np.array(pcd.cluster_dbscan(eps=10.0, min_points=10))
+            valid_labels = labels[labels >= 0]
+            if len(valid_labels) > 0:
+                counts = np.bincount(valid_labels)
+                keep_ids = set(np.nonzero(counts >= max(80, int(0.15 * len(pcd.points))))[0].tolist())
+                if keep_ids:
+                    keep_idx = np.nonzero(np.isin(labels, list(keep_ids)))[0]
+                    pcd = pcd.select_by_index(keep_idx)
 
         min_pts = 20 if self.mode == "laser" else 150
         if len(pcd.points) < min_pts:
@@ -498,7 +509,7 @@ class IncrementalFuser:
         reg_coarse = o3d.pipelines.registration.registration_icp(
             pcd_ds,
             target_ds,
-            max_correspondence_distance=8.0,
+            max_correspondence_distance=5.0,
             init=self.prev_transform,
             estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=40),
@@ -506,13 +517,23 @@ class IncrementalFuser:
         reg_fine = o3d.pipelines.registration.registration_icp(
             pcd_ds,
             target_ds,
-            max_correspondence_distance=2.0,
+            max_correspondence_distance=1.5,
             init=reg_coarse.transformation,
             estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
         )
 
-        accepted = reg_fine.fitness >= self.min_fitness
+        # Reject drifted/jumped ICP poses so a bad frame never splits the model
+        delta = np.linalg.inv(self.prev_transform) @ reg_fine.transformation
+        step_trans = float(np.linalg.norm(delta[:3, 3]))
+        cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
+        step_deg = float(np.degrees(np.arccos(cos_ang)))
+        accepted = (
+            reg_fine.fitness >= self.min_fitness
+            and reg_fine.inlier_rmse <= 0.85
+            and step_trans <= 25.0
+            and step_deg <= 25.0
+        )
         if accepted:
             self.prev_transform = reg_fine.transformation
             pcd_ds.transform(self.prev_transform)
@@ -563,7 +584,7 @@ def fuse_turntable_scan(
     return fuser.finalize(), stats
 
 
-def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.08):
+def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.20):
     """Build a trimmed Poisson surface mesh from an oriented Open3D PointCloud."""
     import open3d as o3d
 
