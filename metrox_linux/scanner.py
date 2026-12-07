@@ -560,77 +560,29 @@ class IncrementalFuser:
         return idx, len(pcd_ds.points), float(reg_fine.fitness), float(reg_fine.inlier_rmse), accepted
 
     def finalize(self):
-        """Run loop-closure PoseGraph (if keyframes exist), strip isolated clusters, and orient normals."""
+        """Strip outliers and marker clusters, then orient normals outward from object center."""
         import open3d as o3d
-
-        if self.mode != "laser" and 4 <= len(self.keyframes) <= 120:
-            pg = o3d.pipelines.registration.PoseGraph()
-            for _, t_kf in self.keyframes:
-                pg.nodes.append(o3d.pipelines.registration.PoseGraphNode(t_kf.copy()))
-
-            n_kf = len(self.keyframes)
-            for i in range(n_kf):
-                pcd_i, t_i = self.keyframes[i]
-                # Odometry edge i -> i+1
-                if i + 1 < n_kf:
-                    pcd_j, t_j = self.keyframes[i + 1]
-                    t_rel = np.linalg.inv(t_j) @ t_i
-                    info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
-                        pcd_i, pcd_j, 2.5, t_rel
-                    )
-                    pg.edges.append(
-                        o3d.pipelines.registration.PoseGraphEdge(i, i + 1, t_rel, info, uncertain=False)
-                    )
-                # Loop-closure edges (check wrap-around and distant overlapping keyframes)
-                for j in range(i + 6, n_kf, 2):
-                    pcd_j, t_j = self.keyframes[j]
-                    t_init = np.linalg.inv(t_j) @ t_i
-                    reg = o3d.pipelines.registration.registration_icp(
-                        pcd_i,
-                        pcd_j,
-                        max_correspondence_distance=2.5,
-                        init=t_init,
-                        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-                        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=30),
-                    )
-                    if reg.fitness >= 0.50 and reg.inlier_rmse <= 1.0:
-                        info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
-                            pcd_i, pcd_j, 2.5, reg.transformation
-                        )
-                        pg.edges.append(
-                            o3d.pipelines.registration.PoseGraphEdge(
-                                i, j, reg.transformation, info, uncertain=True
-                            )
-                        )
-
-            option = o3d.pipelines.registration.GlobalOptimizationOption(
-                max_correspondence_distance=2.5,
-                edge_prune_threshold=0.25,
-                reference_node=0,
-            )
-            o3d.pipelines.registration.global_optimization(
-                pg,
-                o3d.pipelines.registration.GlobalOptimizationLevenbergMarquardt(),
-                o3d.pipelines.registration.GlobalOptimizationConvergenceCriteria(),
-                option,
-            )
-            rebuilt = o3d.geometry.PointCloud()
-            for idx_kf, (pcd_kf, _) in enumerate(self.keyframes):
-                part = o3d.geometry.PointCloud(pcd_kf)
-                part.transform(pg.nodes[idx_kf].pose)
-                rebuilt += part
-            self.global_pcd = rebuilt.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
 
         pcd = self.global_pcd
         if len(pcd.points) > 50:
             pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
-            labels = np.array(pcd.cluster_dbscan(eps=8.0, min_points=20))
+            if pcd.has_colors():
+                cols = np.asarray(pcd.colors)
+                non_marker = np.nonzero(cols.mean(axis=1) < 0.82)[0]
+                if len(non_marker) > 100:
+                    pcd = pcd.select_by_index(non_marker)
+            labels = np.array(pcd.cluster_dbscan(eps=4.0, min_points=20))
             valid_labels = labels[labels >= 0]
             if len(valid_labels) > 0:
                 largest_id = int(np.argmax(np.bincount(valid_labels)))
                 pcd = pcd.select_by_index(np.nonzero(labels == largest_id)[0])
-            pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
-            pcd.orient_normals_consistent_tangent_plane(30)
+            pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.5, max_nn=30))
+            center = np.asarray(pcd.get_center(), dtype=np.float64)
+            pts_c = np.asarray(pcd.points) - center
+            nrm = np.asarray(pcd.normals)
+            flip = (pts_c * nrm).sum(axis=1) < 0
+            nrm[flip] *= -1
+            pcd.normals = o3d.utility.Vector3dVector(nrm)
         return pcd
 
 
@@ -663,14 +615,21 @@ def fuse_turntable_scan(
     return fuser.finalize(), stats
 
 
-def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.20):
-    """Build a trimmed Poisson surface mesh from an oriented Open3D PointCloud."""
+def build_poisson_mesh(pcd, depth: int = 8, density_quantile: float = 0.15, max_dist_mm: float = 2.5):
+    """Build a distance- and density-trimmed Poisson surface mesh from an oriented Open3D PointCloud."""
     import open3d as o3d
 
     mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=depth)
     dens = np.asarray(densities)
+    mv = np.asarray(mesh.vertices)
+    remove_mask = np.zeros(len(mv), dtype=bool)
     if len(dens) > 0:
-        thresh = np.quantile(dens, density_quantile)
-        mesh.remove_vertices_by_mask(dens < thresh)
+        remove_mask |= dens < np.quantile(dens, density_quantile)
+    if len(pcd.points) > 0 and len(mv) > 0:
+        pcd_tree = o3d.geometry.KDTreeFlann(pcd)
+        max_d2 = max_dist_mm ** 2
+        far = np.array([pcd_tree.search_knn_vector_3d(v, 1)[2][0] > max_d2 for v in mv])
+        remove_mask |= far
+    mesh.remove_vertices_by_mask(remove_mask)
     mesh.compute_vertex_normals()
     return mesh
