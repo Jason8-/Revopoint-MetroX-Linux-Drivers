@@ -389,7 +389,7 @@ class IncrementalFuser:
         self,
         calib: StereoCalibration,
         voxel_size: float = 0.8,
-        min_fitness: float = 0.65,
+        min_fitness: float = 0.45,
         z_min_mm: float = 120.0,
         z_max_mm: float = 550.0,
         remove_plane: bool = True,
@@ -509,7 +509,7 @@ class IncrementalFuser:
         reg_coarse = o3d.pipelines.registration.registration_icp(
             pcd_ds,
             target_ds,
-            max_correspondence_distance=5.0,
+            max_correspondence_distance=8.0,
             init=self.prev_transform,
             estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=40),
@@ -517,22 +517,25 @@ class IncrementalFuser:
         reg_fine = o3d.pipelines.registration.registration_icp(
             pcd_ds,
             target_ds,
-            max_correspondence_distance=1.5,
+            max_correspondence_distance=2.0,
             init=reg_coarse.transformation,
             estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
         )
 
-        # Reject drifted/jumped ICP poses so a bad frame never splits the model
+        # Reject drifted/jumped ICP poses using object centroid shift (not camera-origin lever arm)
         delta = np.linalg.inv(self.prev_transform) @ reg_fine.transformation
-        step_trans = float(np.linalg.norm(delta[:3, 3]))
+        obj_center = np.asarray(pcd_ds.get_center(), dtype=np.float64)
+        p_prev = self.prev_transform[:3, :3] @ obj_center + self.prev_transform[:3, 3]
+        p_new = reg_fine.transformation[:3, :3] @ obj_center + reg_fine.transformation[:3, 3]
+        step_trans = float(np.linalg.norm(p_new - p_prev))
         cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
         step_deg = float(np.degrees(np.arccos(cos_ang)))
         accepted = (
             reg_fine.fitness >= self.min_fitness
-            and reg_fine.inlier_rmse <= 0.85
-            and step_trans <= 25.0
-            and step_deg <= 25.0
+            and reg_fine.inlier_rmse <= 1.0
+            and step_trans <= 20.0
+            and step_deg <= 20.0
         )
         if accepted:
             self.prev_transform = reg_fine.transformation
