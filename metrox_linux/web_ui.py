@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -28,11 +30,18 @@ HTML_PAGE = """<!DOCTYPE html>
   .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }
   label { display: block; font-size: 13px; margin: 10px 0 4px; color: #8b949e; }
   select, input, button { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; }
+  input[type="checkbox"] { width: auto; margin-right: 6px; vertical-align: middle; }
+  .check-row { display: flex; align-items: center; margin-top: 10px; font-size: 13px; color: #e6edf3; cursor: pointer; }
   .row { display: flex; gap: 8px; margin-top: 12px; }
   button { cursor: pointer; font-weight: 600; }
   .btn-start { background: #238636; border-color: #2ea043; }
   .btn-stop { background: #da3633; border-color: #f85149; }
   .btn-sec { background: #1f6feb; border-color: #388bfd; }
+  .btn-sm { padding: 4px 8px; font-size: 11px; width: auto; }
+  .history { margin-top: 12px; max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .hist-item { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px; font-size: 12px; }
+  .hist-name { font-family: monospace; color: #58a6ff; margin-bottom: 6px; }
+  .hist-btns { display: flex; gap: 6px; }
   .status { margin-top: 12px; font-family: monospace; font-size: 12px; background: #0d1117; padding: 10px; border-radius: 6px; white-space: pre-wrap; }
   img { width: 100%; border-radius: 8px; border: 1px solid #30363d; background: #000; }
 </style>
@@ -46,11 +55,12 @@ HTML_PAGE = """<!DOCTYPE html>
         <option value="full-field">Full-Field (Structured Light)</option>
         <option value="laser">Blue Laser (Parallel Lines)</option>
       </select>
+      <label class="check-row"><input id="manual" type="checkbox" onchange="applyConfig()"> Manual Exposure &amp; Gain</label>
       <label>Exposure (us): <span id="expVal">1000</span></label>
-      <input id="exposure" type="range" min="100" max="3000" step="50" value="1000"
+      <input id="exposure" type="range" min="100" max="3000" step="50" value="1000" disabled
              oninput="expVal.textContent=this.value">
       <label>Gain: <span id="gainVal">5</span></label>
-      <input id="gain" type="range" min="1" max="15" step="1" value="5"
+      <input id="gain" type="range" min="1" max="15" step="1" value="5" disabled
              oninput="gainVal.textContent=this.value">
       <div class="row">
         <button class="btn-sec" onclick="applyConfig()">Apply Settings</button>
@@ -59,10 +69,8 @@ HTML_PAGE = """<!DOCTYPE html>
         <button class="btn-start" onclick="startScan()">Start Scan</button>
         <button class="btn-stop" onclick="stopScan()">Stop &amp; Fuse</button>
       </div>
-      <div class="row">
-        <button onclick="downloadPly('cloud')">Download Cloud (.ply)</button>
-        <button onclick="downloadPly('mesh')">Download Mesh (.ply)</button>
-      </div>
+      <label>Scan History</label>
+      <div class="history" id="history">Loading...</div>
       <div class="status" id="status">Initializing...</div>
     </div>
     <div class="card">
@@ -71,32 +79,76 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 <script>
 const elMode = document.getElementById('mode');
+const elManual = document.getElementById('manual');
 const elExp = document.getElementById('exposure');
 const elGain = document.getElementById('gain');
+const elExpVal = document.getElementById('expVal');
+const elGainVal = document.getElementById('gainVal');
+const elHistory = document.getElementById('history');
 const elStatus = document.getElementById('status');
 
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {}) });
   return r.json();
 }
+function syncSliderLock() {
+  elExp.disabled = !elManual.checked;
+  elGain.disabled = !elManual.checked;
+}
 function applyConfig() {
-  post('/api/config', { mode: elMode.value, exposure: +elExp.value, gain: +elGain.value });
+  syncSliderLock();
+  post('/api/config', { mode: elMode.value, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
 }
 function startScan() {
-  post('/api/scan/start', { mode: elMode.value, exposure: +elExp.value, gain: +elGain.value });
+  post('/api/scan/start', { mode: elMode.value, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
 }
 function stopScan() {
   post('/api/scan/stop', {});
 }
-function downloadPly(kind) {
-  window.location = '/api/download/' + kind;
+function downloadScan(id, kind) {
+  window.location = '/api/scans/' + encodeURIComponent(id) + '/' + kind;
 }
+async function deleteScan(id) {
+  await post('/api/scans/delete', { id });
+  await refreshHistory();
+}
+async function refreshHistory() {
+  try {
+    const scans = await (await fetch('/api/scans')).json();
+    if (!scans.length) {
+      elHistory.innerHTML = '<div style="color:#8b949e;font-size:12px">No saved scans yet.</div>';
+      return;
+    }
+    elHistory.innerHTML = scans.map(s => `
+      <div class="hist-item">
+        <div class="hist-name">${s.id}</div>
+        <div class="hist-btns">
+          ${s.has_cloud ? `<button class="btn-sm btn-sec" onclick="downloadScan('${s.id}','cloud')">Cloud</button>` : ''}
+          ${s.has_mesh ? `<button class="btn-sm btn-sec" onclick="downloadScan('${s.id}','mesh')">Mesh</button>` : ''}
+          <button class="btn-sm btn-stop" onclick="deleteScan('${s.id}')">Delete</button>
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {}
+}
+let wasFusing = false;
 setInterval(async () => {
   try {
     const s = await (await fetch('/api/status')).json();
+    elManual.checked = !!s.manual;
+    syncSliderLock();
+    if (!s.manual) {
+      elExp.value = s.exposure_us;
+      elExpVal.textContent = s.exposure_us;
+      elGain.value = s.gain;
+      elGainVal.textContent = s.gain;
+    }
+    if (wasFusing && !s.fusing) refreshHistory();
+    wasFusing = !!s.fusing;
     elStatus.textContent = JSON.stringify(s, null, 2);
   } catch (e) {}
 }, 800);
+refreshHistory();
 </script>
 </body>
 </html>
@@ -112,6 +164,7 @@ class ScannerSession:
         self.calib_path = Path(calib_path)
         self.lock = threading.Lock()
         self.mode = "full-field"
+        self.manual = False
         self.exposure = 1000
         self.gain = 5
         self.scanning = False
@@ -123,11 +176,13 @@ class ScannerSession:
         self.last_tris = 0
         self.latest_jpeg: Optional[bytes] = None
         self._stop_flag = False
-        self._pending_config: Optional[tuple[str, int, int]] = None
+        self._pending_config: Optional[tuple[str, int, int, Optional[bool]]] = None
         self._config_event = threading.Event()
         self._latest_scan_frame: Optional[tuple[np.ndarray, np.ndarray]] = None
         self._fuser: Optional[IncrementalFuser] = None
         self._scan_thread: Optional[threading.Thread] = None
+        self._current_scan_id: Optional[str] = None
+        self._last_auto_ts = 0.0
         self._depth_dev: Optional[str] = None
         self._dev: Optional[MetroXDevice] = None
         self._cap = None
@@ -201,11 +256,70 @@ class ScannerSession:
                 self._dev.configure_full_field(width=800, height=600, exposure_us=exposure, gain=gain, projector=True)
             self.last_message = f"Configured {mode} (exp={exposure}us, gain={gain})"
 
-    def apply_config(self, mode: str, exposure: int, gain: int) -> None:
+    def apply_config(self, mode: str, exposure: int, gain: int, manual: Optional[bool] = None) -> None:
         with self.lock:
-            self._pending_config = (mode, exposure, gain)
+            self._pending_config = (mode, exposure, gain, manual)
             self._config_event.clear()
         self._config_event.wait(timeout=3.0)
+
+    def _auto_tune_exposure_gain(self, ir_left: np.ndarray) -> None:
+        """Closed-loop auto exposure (0x911) and gain (0x706) when manual mode is disabled."""
+        now = time.monotonic()
+        if self.manual or self._dev is None or (now - self._last_auto_ts) < 0.6:
+            return
+        self._last_auto_ts = now
+
+        sat_ratio = float((ir_left >= 250).mean())
+        if self.mode == "laser":
+            level = float(np.percentile(ir_left, 99.2))
+            lo, hi, sat_limit = 155.0, 225.0, 0.015
+        else:
+            nz = ir_left[ir_left > 8]
+            level = float(np.percentile(nz, 92)) if len(nz) > 200 else float(np.percentile(ir_left, 95))
+            lo, hi, sat_limit = 145.0, 215.0, 0.035
+
+        new_exp, new_gain = self.exposure, self.gain
+        if sat_ratio > sat_limit or level > hi:
+            if new_gain > 3:
+                new_gain = max(1, new_gain - 1)
+            else:
+                new_exp = max(100, int(new_exp * 0.8))
+        elif level < lo and sat_ratio < sat_limit * 0.5:
+            if new_exp < 2200:
+                new_exp = min(3000, max(new_exp + 150, int(new_exp * 1.25)))
+            elif new_gain < 15:
+                new_gain = min(15, new_gain + 1)
+
+        if new_exp != self.exposure or new_gain != self.gain:
+            self.exposure = new_exp
+            self.gain = new_gain
+            self._dev.set_exposure_gain(new_exp, new_gain)
+
+    def list_scans(self) -> list[dict]:
+        """List saved timestamped scans in out_dir, newest first."""
+        scans: dict[str, dict] = {}
+        for p in self.out_dir.iterdir():
+            if not p.is_file():
+                continue
+            m = re.fullmatch(r"([0-9A-Za-z_-]+)_(cloud|mesh)\.ply", p.name)
+            if not m:
+                continue
+            sid, kind = m.group(1), m.group(2)
+            entry = scans.setdefault(sid, {"id": sid, "has_cloud": False, "has_mesh": False})
+            entry[f"has_{kind}"] = True
+        return [scans[k] for k in sorted(scans.keys(), reverse=True)]
+
+    def delete_scan(self, scan_id: str) -> bool:
+        """Delete both cloud and mesh PLY files for a validated scan_id."""
+        if not re.fullmatch(r"[0-9A-Za-z_-]+", scan_id):
+            return False
+        removed = False
+        for suffix in ("_cloud.ply", "_mesh.ply"):
+            p = self.out_dir / f"{scan_id}{suffix}"
+            if p.exists():
+                p.unlink()
+                removed = True
+        return removed
 
     def _scan_worker(self) -> None:
         while self.scanning and not self._stop_flag:
@@ -227,22 +341,23 @@ class ScannerSession:
             )
             time.sleep(0.10 if self.mode == "laser" else 0.15)
 
-    def start_scan(self, mode: str, exposure: int, gain: int) -> None:
+    def start_scan(self, mode: str, exposure: int, gain: int, manual: Optional[bool] = None) -> None:
         if self.scanning or self.fusing:
             return
-        self.apply_config(mode, exposure, gain)
+        self.apply_config(mode, exposure, gain, manual=manual)
         if self._calib is None:
             self.last_message = "Calibration not loaded."
             return
         with self.lock:
             self._latest_scan_frame = None
+            self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             self._fuser = IncrementalFuser(self._calib, voxel_size=0.8, remove_plane=True, mode=self.mode)
             self.captured_frames = 0
             self.accepted_frames = 0
             self.last_points = 0
             self.last_tris = 0
             self.scanning = True
-            self.last_message = f"Scanning ({self.mode})..."
+            self.last_message = f"Scanning ({self.mode}, {self._current_scan_id})..."
         self._scan_thread = threading.Thread(target=self._scan_worker, daemon=True)
         self._scan_thread.start()
 
@@ -253,6 +368,7 @@ class ScannerSession:
             self.scanning = False
             fuser = self._fuser
             scan_thread = self._scan_thread
+            scan_id = self._current_scan_id or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             self.fusing = True
             self.last_message = f"Finalizing {self.last_points} pts..."
 
@@ -269,14 +385,14 @@ class ScannerSession:
                 if len(pcd.points) == 0:
                     self.last_message = "No 3D points captured."
                     return
-                cloud_p = self.out_dir / "scan_cloud.ply"
+                cloud_p = self.out_dir / f"{scan_id}_cloud.ply"
                 o3d.io.write_point_cloud(str(cloud_p), pcd)
                 self.last_points = len(pcd.points)
                 if len(pcd.points) >= 500:
                     mesh = build_poisson_mesh(pcd, depth=8)
-                    o3d.io.write_triangle_mesh(str(self.out_dir / "scan_mesh.ply"), mesh)
+                    o3d.io.write_triangle_mesh(str(self.out_dir / f"{scan_id}_mesh.ply"), mesh)
                     self.last_tris = len(mesh.triangles)
-                self.last_message = f"Done: {self.last_points} pts, {self.last_tris} tris"
+                self.last_message = f"Saved {scan_id}: {self.last_points} pts, {self.last_tris} tris"
             except Exception as exc:
                 self.last_message = f"Fuse error: {exc}"
             finally:
@@ -293,12 +409,18 @@ class ScannerSession:
                     self._pending_config = None
             if pending is not None:
                 prev_mode = self.mode
+                if pending[3] is not None:
+                    self.manual = bool(pending[3])
                 if pending[0] == prev_mode and self._cap is not None and self._dev is not None:
                     try:
-                        self.exposure = pending[1]
-                        self.gain = pending[2]
-                        self._dev.set_exposure_gain(pending[1], pending[2])
-                        self.last_message = f"Updated {self.mode} (exp={pending[1]}us, gain={pending[2]})"
+                        if self.manual:
+                            self.exposure = pending[1]
+                            self.gain = pending[2]
+                            self._dev.set_exposure_gain(pending[1], pending[2])
+                        self.last_message = (
+                            f"Updated {self.mode} ({'manual' if self.manual else 'auto'}, "
+                            f"exp={self.exposure}us, gain={self.gain})"
+                        )
                     finally:
                         self._config_event.set()
                 else:
@@ -309,7 +431,7 @@ class ScannerSession:
                     try:
                         if prev_mode == "laser" and pending[0] != "laser":
                             self._reset_uvc_format_yuy2()
-                        self._apply_hardware(*pending)
+                        self._apply_hardware(pending[0], pending[1], pending[2])
                         self._open_cap()
                     finally:
                         self._config_event.set()
@@ -327,6 +449,7 @@ class ScannerSession:
             raw_u8 = arr[600:1200].view(np.uint8).reshape(-1)
             ir_left = raw_u8[:480000].reshape(600, 800).copy()
             ir_right = raw_u8[480000:960000].reshape(600, 800).copy()
+            self._auto_tune_exposure_gain(ir_left)
 
             with self.lock:
                 if self.scanning:
@@ -374,6 +497,7 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
             elif self.path == "/api/status":
                 data = json.dumps({
                     "mode": session.mode,
+                    "manual": session.manual,
                     "exposure_us": session.exposure,
                     "gain": session.gain,
                     "scanning": session.scanning,
@@ -388,6 +512,29 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(data)
+            elif self.path == "/api/scans":
+                data = json.dumps(session.list_scans()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+            elif self.path.startswith("/api/scans/"):
+                parts = self.path.strip("/").split("/")
+                if len(parts) == 4 and parts[3] in ("cloud", "mesh") and re.fullmatch(r"[0-9A-Za-z_-]+", parts[2]):
+                    fname = f"{parts[2]}_{parts[3]}.ply"
+                    fpath = session.out_dir / fname
+                    if not fpath.exists():
+                        self.send_error(404, f"{fname} not found")
+                        return
+                    blob = fpath.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                else:
+                    self.send_error(404)
             elif self.path.startswith("/api/download/"):
                 kind = self.path.rsplit("/", 1)[-1]
                 fname = "scan_mesh.ply" if kind == "mesh" else "scan_cloud.ply"
@@ -426,15 +573,19 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     payload.get("mode", session.mode),
                     int(payload.get("exposure", session.exposure)),
                     int(payload.get("gain", session.gain)),
+                    manual=payload.get("manual"),
                 )
             elif self.path == "/api/scan/start":
                 session.start_scan(
                     payload.get("mode", session.mode),
                     int(payload.get("exposure", session.exposure)),
                     int(payload.get("gain", session.gain)),
+                    manual=payload.get("manual"),
                 )
             elif self.path == "/api/scan/stop":
                 session.stop_scan_and_fuse()
+            elif self.path == "/api/scans/delete":
+                session.delete_scan(str(payload.get("id", "")))
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
