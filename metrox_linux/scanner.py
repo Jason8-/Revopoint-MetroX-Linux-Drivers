@@ -11,11 +11,12 @@ from .calibration import StereoCalibration
 _RECTIFY_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
-def _get_rectify_maps(calib: StereoCalibration, w: int, h: int):
-    """Cache stereo rectification maps and Q matrix for (calib, w, h)."""
+def _get_rectify_maps(calib: StereoCalibration, w: int, h: int, rect_h: Optional[int] = None):
+    """Cache stereo rectification maps and Q matrix for (calib, w, h, rect_h)."""
     import cv2
 
-    key = (id(calib), w, h)
+    out_h = rect_h or h
+    key = (id(calib), w, h, out_h)
     if key in _RECTIFY_CACHE:
         return _RECTIFY_CACHE[key]
 
@@ -37,9 +38,12 @@ def _get_rectify_maps(calib: StereoCalibration, w: int, h: int):
     r_mat = np.array(calib.stereo_rotation, dtype=np.float64).reshape(3, 3)
     t_vec = np.array(calib.stereo_translation, dtype=np.float64).reshape(3, 1)
 
-    r1, r2, p1, p2, q_mat, _, _ = cv2.stereoRectify(k_l, d_l, k_r, d_r, (w, h), r_mat, t_vec)
-    map_lx, map_ly = cv2.initUndistortRectifyMap(k_l, d_l, r1, p1, (w, h), cv2.CV_32FC1)
-    map_rx, map_ry = cv2.initUndistortRectifyMap(k_r, d_r, r2, p2, (w, h), cv2.CV_32FC1)
+    new_sz = (w, out_h)
+    r1, r2, p1, p2, q_mat, _, _ = cv2.stereoRectify(
+        k_l, d_l, k_r, d_r, (w, h), r_mat, t_vec, alpha=1.0, newImageSize=new_sz
+    )
+    map_lx, map_ly = cv2.initUndistortRectifyMap(k_l, d_l, r1, p1, new_sz, cv2.CV_32FC1)
+    map_rx, map_ry = cv2.initUndistortRectifyMap(k_r, d_r, r2, p2, new_sz, cv2.CV_32FC1)
     res = (map_lx, map_ly, map_rx, map_ry, q_mat)
     _RECTIFY_CACHE[key] = res
     return res
@@ -84,7 +88,7 @@ def depth_to_open3d_pcd(
     return pcd
 
 
-def _detect_markers_and_mask(rect_img: np.ndarray, marker_thresh: int = 45) -> tuple[list[tuple[float, float, float]], np.ndarray]:
+def _detect_markers_and_mask(rect_img: np.ndarray, marker_thresh: int = 30) -> tuple[list[tuple[float, float, float]], np.ndarray]:
     """Detect circular retroreflective markers and return ([(cx, cy, area), ...], dilated_mask)."""
     import cv2
 
@@ -178,7 +182,8 @@ def laser_pair_with_markers(
     import open3d as o3d
 
     h, w = ir_left.shape[:2]
-    map_lx, map_ly, map_rx, map_ry, q_mat = _get_rectify_maps(calib, w, h)
+    rect_h = int(h * 1.6)
+    map_lx, map_ly, map_rx, map_ry, q_mat = _get_rectify_maps(calib, w, h, rect_h=rect_h)
 
     rect_l = cv2.remap(ir_left, map_lx, map_ly, cv2.INTER_LINEAR)
     rect_r = cv2.remap(ir_right, map_rx, map_ry, cv2.INTER_LINEAR)
@@ -186,15 +191,15 @@ def laser_pair_with_markers(
     markers_l, mask_l = _detect_markers_and_mask(rect_l)
     markers_r, mask_r = _detect_markers_and_mask(rect_r)
 
-    # Triangulate stereo markers along vertical epipolar lines (|xl - xr| <= 4 px)
+    # Triangulate stereo markers along vertical epipolar lines (|xl - xr| <= 6.5 px)
     marker_uvd: list[tuple[float, float, float]] = []
     for cxl, cyl, areal in markers_l:
         best = None
-        best_dx = 5.0
+        best_dx = 6.5
         for cxr, cyr, arear in markers_r:
             dx = abs(cxl - cxr)
             disp = cyl - cyr
-            if dx <= best_dx and 20.0 < abs(disp) < 600.0:
+            if dx <= best_dx and 20.0 < abs(disp) < float(rect_h):
                 ratio = max(areal, arear) / max(min(areal, arear), 1.0)
                 if ratio <= 2.5:
                     best_dx = dx
@@ -206,6 +211,20 @@ def laser_pair_with_markers(
     peaks_l = _extract_vertical_peaks(rect_l, thresh=thresh, exclude_mask=mask_l)
     peaks_r = _extract_vertical_peaks(rect_r, thresh=thresh, exclude_mask=mask_r)
 
+    exact_disps = [
+        float(yl - yr)
+        for x in range(w)
+        if len(peaks_l[x]) > 0 and len(peaks_l[x]) == len(peaks_r[x])
+        for yl, yr in zip(peaks_l[x], peaks_r[x])
+        if 20.0 < abs(yl - yr) < float(rect_h)
+    ]
+    if exact_disps:
+        ref_abs_disp = float(np.median(np.abs(exact_disps)))
+    elif marker_uvd:
+        ref_abs_disp = float(np.median([abs(d[2]) for d in marker_uvd]))
+    else:
+        ref_abs_disp = 480.0
+
     pts_2d_disp: list[tuple[float, float, float]] = []
     for x in range(w):
         pl = peaks_l[x]
@@ -215,15 +234,15 @@ def laser_pair_with_markers(
         if len(pl) == len(pr):
             for yl, yr in zip(pl, pr):
                 d = yl - yr
-                if 20.0 < abs(d) < 600.0:
+                if 20.0 < abs(d) < float(rect_h):
                     pts_2d_disp.append((float(x), float(yl), float(d)))
         else:
             for yl in pl:
                 diffs = yl - pr
-                valid = pr[(np.abs(diffs) > 20.0) & (np.abs(diffs) < 600.0)]
-                if len(valid) == 1:
-                    d = yl - valid[0]
-                    pts_2d_disp.append((float(x), float(yl), float(d)))
+                valid_idx = np.nonzero((np.abs(diffs) > 20.0) & (np.abs(diffs) < float(rect_h)))[0]
+                if len(valid_idx) >= 1:
+                    best_i = valid_idx[int(np.argmin(np.abs(np.abs(diffs[valid_idx]) - ref_abs_disp)))]
+                    pts_2d_disp.append((float(x), float(yl), float(diffs[best_i])))
 
     xyz = _triangulate_uv_disp(pts_2d_disp, q_mat, z_min_mm, z_max_mm)
     pcd = o3d.geometry.PointCloud()
@@ -566,12 +585,15 @@ class IncrementalFuser:
         pcd = self.global_pcd
         if len(pcd.points) > 50:
             pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
-            if pcd.has_colors():
-                cols = np.asarray(pcd.colors)
-                non_marker = np.nonzero(cols.mean(axis=1) < 0.82)[0]
-                if len(non_marker) > 100:
-                    pcd = pcd.select_by_index(non_marker)
-            labels = np.array(pcd.cluster_dbscan(eps=4.0, min_points=20))
+            if self.mode != "laser":
+                if pcd.has_colors():
+                    cols = np.asarray(pcd.colors)
+                    non_marker = np.nonzero(cols.mean(axis=1) < 0.82)[0]
+                    if len(non_marker) > 100:
+                        pcd = pcd.select_by_index(non_marker)
+                labels = np.array(pcd.cluster_dbscan(eps=4.0, min_points=20))
+            else:
+                labels = np.array(pcd.cluster_dbscan(eps=15.0, min_points=10))
             valid_labels = labels[labels >= 0]
             if len(valid_labels) > 0:
                 largest_id = int(np.argmax(np.bincount(valid_labels)))
