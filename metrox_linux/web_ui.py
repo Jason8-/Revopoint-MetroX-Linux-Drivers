@@ -55,7 +55,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <option value="full-field">Full-Field (Structured Light)</option>
         <option value="laser">Blue Laser (Parallel Lines)</option>
       </select>
-      <label class="check-row"><input id="highRes" type="checkbox" onchange="applyConfig()"> 2MP High-Res (1600x1200)</label>
+      <label class="check-row"><input id="highRes" type="checkbox" onchange="applyConfig()"> 2MP High-Res (1600x1200, Laser)</label>
       <label class="check-row"><input id="rgbColor" type="checkbox" checked onchange="applyConfig()"> RGB Color Mapping</label>
       <label class="check-row"><input id="manual" type="checkbox" onchange="applyConfig()"> Manual Exposure &amp; Gain</label>
       <label>Exposure (us): <span id="expVal">1000</span></label>
@@ -199,11 +199,14 @@ class ScannerSession:
         self._calib = None
         self._rgb_calib: Optional[RgbCalibration] = None
 
+    def _use_2mp(self) -> bool:
+        return self.high_res and self.mode == "laser"
+
     def _open_cap(self) -> None:
         if not self._depth_dev:
             return
-        w = 1600 if self.high_res else 800
-        h = 2400 if self.high_res else 1200
+        w = 1600 if self._use_2mp() else 800
+        h = 2400 if self._use_2mp() else 1200
         cap = cv2.VideoCapture(self._depth_dev, cv2.CAP_V4L2)
         if not cap.isOpened():
             raise RuntimeError(f"Failed to open {self._depth_dev}")
@@ -293,7 +296,7 @@ class ScannerSession:
         self.gain = gain
         if high_res is not None:
             self.high_res = bool(high_res)
-        w, h = (1600, 1200) if self.high_res else (800, 600)
+        w, h = (1600, 1200) if self._use_2mp() else (800, 600)
         if self._dev is not None:
             if mode == "laser":
                 self._dev.configure_laser(width=w, height=h, exposure_us=exposure, gain=gain, laser_on=True)
@@ -337,16 +340,17 @@ class ScannerSession:
                 elif new_gain < 15:
                     new_gain = min(15, new_gain + 1)
         else:
-            # Exclude saturated retroreflective turntable markers (>=240) so they don't underexpose the object
+            # Exclude saturated retroreflective markers (>=240), but step down if the object itself blows out
+            sat_ratio = float((ir_left >= 240).mean())
             obj = ir_left[(ir_left > 8) & (ir_left < 240)]
             level = float(np.percentile(obj, 85)) if len(obj) > 200 else 0.0
             depth_nz = int((depth_u16 > 0).sum()) if depth_u16 is not None else 0
-            if level > 155.0:
+            if sat_ratio > 0.08 or level > 155.0:
                 if new_gain > 4:
                     new_gain = max(1, new_gain - 1)
                 else:
                     new_exp = max(700, int(new_exp * 0.85))
-            elif level < 85.0 or depth_nz < 10000:
+            elif sat_ratio < 0.05 and (level < 85.0 or depth_nz < 10000):
                 if new_exp < 1400:
                     new_exp = min(1800, max(new_exp + 150, int(new_exp * 1.2)))
                 elif new_gain < 8:
@@ -421,7 +425,7 @@ class ScannerSession:
         with self.lock:
             self._latest_scan_frame = None
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            voxel = 0.25 if self.high_res else 0.5
+            voxel = 0.25 if self._use_2mp() else 0.5
             rcal = self._rgb_calib if self.rgb_color else None
             self._fuser = IncrementalFuser(
                 self._calib, voxel_size=voxel, remove_plane=True, mode=self.mode, rgb_calib=rcal
@@ -489,7 +493,7 @@ class ScannerSession:
                 if pending[5] is not None:
                     self.rgb_color = bool(pending[5])
                 new_hr = bool(pending[4]) if pending[4] is not None else self.high_res
-                if pending[0] == prev_mode and new_hr == prev_hr and self._cap is not None and self._dev is not None:
+                if pending[0] == prev_mode and (new_hr == prev_hr or pending[0] != "laser") and self._cap is not None and self._dev is not None:
                     try:
                         if self.manual:
                             self.exposure = pending[1]
@@ -520,8 +524,8 @@ class ScannerSession:
             if not ok or frame is None:
                 time.sleep(0.02)
                 continue
-            sw = 1600 if self.high_res else 800
-            sh = 1200 if self.high_res else 600
+            sw = 1600 if self._use_2mp() else 800
+            sh = 1200 if self._use_2mp() else 600
             plane = sw * sh
             arr = np.asarray(frame)
             if arr.dtype != np.uint16 or arr.shape != (sh * 2, sw):
