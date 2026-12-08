@@ -140,23 +140,31 @@ def _detect_markers_and_mask(img: np.ndarray) -> tuple[list[tuple[float, float, 
     b_mask = (img >= 25).astype(np.uint8)
     nm, lab_m, stats_m, _ = cv2.connectedComponentsWithStats(b_mask, connectivity=8)
     mask = np.zeros_like(b_mask)
-    min_dim_m = max(3, int(3 * s))
-    max_dim_m = max(10, int(42 * s))
-    min_area_m = max(8, int(8 * s * s))
-    for idx in range(1, nm):
-        x0 = int(stats_m[idx, cv2.CC_STAT_LEFT])
-        y0 = int(stats_m[idx, cv2.CC_STAT_TOP])
-        bw = int(stats_m[idx, cv2.CC_STAT_WIDTH])
-        bh = int(stats_m[idx, cv2.CC_STAT_HEIGHT])
-        area = int(stats_m[idx, cv2.CC_STAT_AREA])
-        if min_dim_m <= bw <= max_dim_m and min_dim_m <= bh <= max_dim_m and area >= min_area_m:
-            aspect = bw / float(max(bh, 1))
-            fill = area / float(bw * bh)
-            if 0.25 <= aspect <= 3.5 and fill >= 0.40:
-                sub_lab = lab_m[y0 : y0 + bh, x0 : x0 + bw]
-                mask[y0 : y0 + bh, x0 : x0 + bw][sub_lab == idx] = 255
+    if nm > 1:
+        min_dim_m = max(3, int(3 * s))
+        max_dim_m = max(10, int(42 * s))
+        min_area_m = max(8, int(8 * s * s))
+        bw_m = stats_m[1:, cv2.CC_STAT_WIDTH]
+        bh_m = stats_m[1:, cv2.CC_STAT_HEIGHT]
+        ar_m = stats_m[1:, cv2.CC_STAT_AREA]
+        asp_m = bw_m / np.maximum(bh_m, 1).astype(np.float64)
+        fill_m = ar_m / np.maximum(bw_m * bh_m, 1).astype(np.float64)
+        valid_m = (
+            (bw_m >= min_dim_m) & (bw_m <= max_dim_m)
+            & (bh_m >= min_dim_m) & (bh_m <= max_dim_m)
+            & (ar_m >= min_area_m)
+            & (asp_m >= 0.25) & (asp_m <= 3.5) & (fill_m >= 0.40)
+        )
+        for idx in (np.nonzero(valid_m)[0] + 1).tolist():
+            x0 = int(stats_m[idx, cv2.CC_STAT_LEFT])
+            y0 = int(stats_m[idx, cv2.CC_STAT_TOP])
+            bw = int(stats_m[idx, cv2.CC_STAT_WIDTH])
+            bh = int(stats_m[idx, cv2.CC_STAT_HEIGHT])
+            sub_lab = lab_m[y0 : y0 + bh, x0 : x0 + bw]
+            mask[y0 : y0 + bh, x0 : x0 + bw][sub_lab == idx] = 255
     k_dil = max(3, int(round(7 * s)) | 1)
-    mask = cv2.dilate(mask, np.ones((k_dil, k_dil), np.uint8), iterations=1)
+    mask = cv2.dilate(mask, np.ones((k_dil, 1), np.uint8), iterations=1)
+    mask = cv2.dilate(mask, np.ones((1, k_dil), np.uint8), iterations=1)
 
     # Strict bright markers with intensity-weighted centroids for sub-pixel 3D tracking.
     # Morphological opening strips 1-4px laser lines that intersect markers in IR Right/Left.
@@ -167,28 +175,36 @@ def _detect_markers_and_mask(img: np.ndarray) -> tuple[list[tuple[float, float, 
     opened = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((k_open, k_open), np.uint8))
     n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
     markers: list[tuple[float, float, float]] = []
-    min_dim = max(4, int(4 * s))
-    max_dim = max(12, int(60 * s))
-    min_area = max(14, int(14 * s * s))
-    for idx in range(1, n_lab):
-        x0 = int(stats[idx, cv2.CC_STAT_LEFT])
-        y0 = int(stats[idx, cv2.CC_STAT_TOP])
-        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
-        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
-        area = int(stats[idx, cv2.CC_STAT_AREA])
-        if min_dim <= bw <= max_dim and min_dim <= bh <= max_dim and area >= min_area:
-            aspect = bw / float(max(bh, 1))
-            fill = area / float(bw * bh)
-            if 0.25 <= aspect <= 4.0 and fill >= 0.42:
-                sub_comp = labels[y0 : y0 + bh, x0 : x0 + bw] == idx
-                sub_img = img[y0 : y0 + bh, x0 : x0 + bw]
-                if int(sub_img[sub_comp].max()) >= peak_thr:
-                    ys, xs = np.nonzero(sub_comp)
-                    wt = sub_img[ys, xs].astype(np.float64)
-                    wsum = float(wt.sum())
-                    cx = x0 + float((xs * wt).sum() / wsum)
-                    cy = y0 + float((ys * wt).sum() / wsum)
-                    markers.append((cx, cy, float(area)))
+    if n_lab > 1:
+        min_dim = max(4, int(4 * s))
+        max_dim = max(12, int(60 * s))
+        min_area = max(14, int(14 * s * s))
+        bw_a = stats[1:, cv2.CC_STAT_WIDTH]
+        bh_a = stats[1:, cv2.CC_STAT_HEIGHT]
+        ar_a = stats[1:, cv2.CC_STAT_AREA]
+        asp_a = bw_a / np.maximum(bh_a, 1).astype(np.float64)
+        fill_a = ar_a / np.maximum(bw_a * bh_a, 1).astype(np.float64)
+        valid_a = (
+            (bw_a >= min_dim) & (bw_a <= max_dim)
+            & (bh_a >= min_dim) & (bh_a <= max_dim)
+            & (ar_a >= min_area)
+            & (asp_a >= 0.25) & (asp_a <= 4.0) & (fill_a >= 0.42)
+        )
+        for idx in (np.nonzero(valid_a)[0] + 1).tolist():
+            x0 = int(stats[idx, cv2.CC_STAT_LEFT])
+            y0 = int(stats[idx, cv2.CC_STAT_TOP])
+            bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+            bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            sub_comp = labels[y0 : y0 + bh, x0 : x0 + bw] == idx
+            sub_img = img[y0 : y0 + bh, x0 : x0 + bw]
+            if int(sub_img[sub_comp].max()) >= peak_thr:
+                ys, xs = np.nonzero(sub_comp)
+                wt = sub_img[ys, xs].astype(np.float64)
+                wsum = float(wt.sum())
+                cx = x0 + float((xs * wt).sum() / wsum)
+                cy = y0 + float((ys * wt).sum() / wsum)
+                markers.append((cx, cy, float(area)))
     return markers, mask
 
 
@@ -270,6 +286,107 @@ def _match_markers_raw(
     return _triangulate_raw_q(matched_uvd, calib, w, h, z_min_mm, z_max_mm)
 
 
+def _smooth_curve_points(
+    xs_s: np.ndarray, ys_s: np.ndarray, min_span: int, s: float
+) -> Optional[dict[int, float]]:
+    """Apply 5-tap median spike rejection and Gaussian smoothing to one curve."""
+    n_pts = len(xs_s)
+    if n_pts < min_span:
+        return None
+    meds = np.empty(n_pts, dtype=np.float64)
+    for idx_i in range(n_pts):
+        meds[idx_i] = np.median(ys_s[max(0, idx_i - 2) : min(n_pts, idx_i + 3)])
+    keep_m = np.abs(ys_s - meds) <= 1.5 * s
+    if int(keep_m.sum()) < min_span:
+        return None
+    kx = xs_s[keep_m].astype(np.float64)
+    ky = ys_s[keep_m]
+    dx = kx[:, None] - kx[None, :]
+    near = np.abs(dx) <= 3.0 * s
+    w_g = np.where(near, np.exp(-0.5 * (dx / (1.5 * s)) ** 2), 0.0)
+    ky_smooth = (w_g @ ky) / np.maximum(w_g.sum(axis=1), 1e-12)
+    return dict(zip(xs_s[keep_m].tolist(), ky_smooth.tolist()))
+
+
+def _link_peaks_into_curves(
+    all_xs: np.ndarray,
+    all_ysub: np.ndarray,
+    all_vals: np.ndarray,
+    k_link: int,
+    min_span: int,
+    s: float,
+) -> list[dict[int, float]]:
+    """Link sparse (x, ysub, val) peaks into continuous smoothed curves without full-frame dilation."""
+    if len(all_xs) < min_span:
+        return []
+    order = np.lexsort((all_ysub, all_xs))
+    xs_l = all_xs[order].tolist()
+    ys_l = all_ysub[order].tolist()
+    vs_l = all_vals[order].tolist()
+
+    # Each active curve: [last_x, last_y, dict[x -> (ysub, val)]]
+    active: list[list] = []
+    finished: list[dict[int, tuple[float, float]]] = []
+    max_dx = max(2, k_link)
+    max_dy = max(3.0, float(k_link))
+
+    i = 0
+    n = len(xs_l)
+    while i < n:
+        cx = xs_l[i]
+        still_active: list[list] = []
+        for c in active:
+            if cx - c[0] <= max_dx:
+                still_active.append(c)
+            elif len(c[2]) >= min_span:
+                finished.append(c[2])
+        active = still_active
+
+        # Collect all peaks at column cx
+        j = i
+        while j < n and xs_l[j] == cx:
+            j += 1
+
+        used_curves: set[int] = set()
+        for k in range(i, j):
+            py, pv = ys_l[k], vs_l[k]
+            best_ci = -1
+            best_d = max_dy + 1.0
+            for ci, c in enumerate(active):
+                if ci in used_curves:
+                    continue
+                dy = abs(py - c[1])
+                if dy <= max_dy and dy < best_d:
+                    best_d = dy
+                    best_ci = ci
+            if best_ci >= 0:
+                c = active[best_ci]
+                c[0] = cx
+                c[1] = py
+                prev = c[2].get(cx)
+                if prev is None or pv > prev[1]:
+                    c[2][cx] = (py, pv)
+                used_curves.add(best_ci)
+            else:
+                active.append([cx, py, {cx: (py, pv)}])
+        i = j
+
+    for c in active:
+        if len(c[2]) >= min_span:
+            finished.append(c[2])
+
+    curves: list[dict[int, float]] = []
+    for cmap in finished:
+        if len(cmap) < min_span:
+            continue
+        xs_s = np.array(sorted(cmap.keys()), dtype=np.int32)
+        ys_s = np.array([cmap[int(x)][0] for x in xs_s], dtype=np.float64)
+        sm = _smooth_curve_points(xs_s, ys_s, min_span, s)
+        if sm is not None:
+            curves.append(sm)
+    return curves
+
+
 def _extract_laser_curves(
     img: np.ndarray,
     exclude_mask: Optional[np.ndarray] = None,
@@ -279,11 +396,25 @@ def _extract_laser_curves(
     """Extract smooth sub-pixel vertical laser curves {x: y_subpixel} immune to ISP zero flanks."""
     import cv2
 
+    from .gpu_accel import get_vulkan_extractor
+
     h, w = img.shape[:2]
     s = w / 800.0
     off = max(5, int(round(5 * s)))
     pad = off + 1
-    # Zero-copy 4-tap vertical median background ignores both the laser peak and adjacent ISP 0-trench pixels
+    k_nms = max(5, int(round(13 * s)) | 1)
+    k_link = max(5, int(round(9 * s)) | 1)
+    min_span = max(4, int(round(4 * s)))
+    half_w = max(2, int(round(2 * s)))
+
+    vk = get_vulkan_extractor()
+    if vk is not None and h > 2 * pad:
+        xs_vk, ysub_vk, vals_vk = vk.extract_peaks(
+            img, exclude_mask, float(thresh), int(min_raw), pad, k_nms // 2, half_w
+        )
+        return _link_peaks_into_curves(xs_vk, ysub_vk, vals_vk, k_link, min_span, s)
+
+    # CPU fallback: 4-tap vertical median background ignores laser peak and adjacent ISP 0-trench pixels
     bg = np.zeros((h, w), dtype=np.float32)
     both_bg = np.zeros((h, w), dtype=np.float32)
     v0 = img[: h - 2 * pad].astype(np.float32)
@@ -315,58 +446,65 @@ def _extract_laser_curves(
     min_span = max(4, int(round(4 * s)))
     half_w = max(2, int(round(2 * s)))
     curves: list[dict[int, float]] = []
-    for cid in range(1, nc):
-        bx0 = int(stats_c[cid, cv2.CC_STAT_LEFT])
-        by0 = int(stats_c[cid, cv2.CC_STAT_TOP])
-        bw = int(stats_c[cid, cv2.CC_STAT_WIDTH])
-        bh = int(stats_c[cid, cv2.CC_STAT_HEIGHT])
-        if bw < min_span:
+    if nc <= 1:
+        return curves
+
+    bw_c = stats_c[1:, cv2.CC_STAT_WIDTH]
+    valid_cids = (np.nonzero(bw_c >= min_span)[0] + 1).tolist()
+    if not valid_cids:
+        return curves
+
+    # Vectorized zero-flank-bounded sub-pixel centroiding for all peak pixels in one pass
+    all_ys, all_xs = np.nonzero(is_peak)
+    if len(all_xs) == 0:
+        return curves
+    all_cids = lab_c[all_ys, all_xs]
+    all_vals = f[all_ys, all_xs]
+    offs = np.arange(-half_w, half_w + 1, dtype=np.int32)
+    wy = np.clip(all_ys[:, None] + offs[None, :], 0, h - 1)
+    w_img = img[wy, all_xs[:, None]]
+    w_f = f[wy, all_xs[:, None]]
+    ok_win = (w_img > 0) & (w_f > 0.15 * all_vals[:, None])
+    # Propagate validity outward from center index half_w so 0-flanks terminate the window
+    up_ok = np.cumprod(ok_win[:, half_w::-1], axis=1)[:, ::-1]
+    dn_ok = np.cumprod(ok_win[:, half_w:], axis=1)
+    mask_win = np.concatenate((up_ok[:, :-1], dn_ok), axis=1).astype(np.float32)
+    wt_win = w_f * mask_win
+    wsum_win = np.maximum(wt_win.sum(axis=1), 1e-6)
+    all_ysub = (wt_win * wy.astype(np.float32)).sum(axis=1) / wsum_win
+
+    for cid in valid_cids:
+        sel = all_cids == cid
+        if int(sel.sum()) < min_span:
             continue
-        sub_ys, sub_xs = np.nonzero(
-            is_peak[by0 : by0 + bh, bx0 : bx0 + bw] & (lab_c[by0 : by0 + bh, bx0 : bx0 + bw] == cid)
-        )
-        if len(sub_xs) < min_span:
+        xs_c = all_xs[sel]
+        vals_c = all_vals[sel]
+        ysub_c = all_ysub[sel]
+        # Keep highest-response peak per column x
+        order = np.argsort(vals_c)
+        xs_ord = xs_c[order]
+        ys_ord = ysub_c[order]
+        # Because order is ascending, later entries overwrite earlier ones -> max val wins
+        col_map = dict(zip(xs_ord.tolist(), ys_ord.tolist()))
+        if len(col_map) < min_span:
             continue
-        ys = sub_ys + by0
-        xs = sub_xs + bx0
-        cdict: dict[int, tuple[float, float]] = {}
-        for x, y0 in zip(xs.tolist(), ys.tolist()):
-            val = float(f[y0, x])
-            if x not in cdict or val > cdict[x][1]:
-                # Zero-bounded sub-pixel centroid stops before any hardware 0-flank pixel
-                y_lo = y0
-                while y_lo > max(0, y0 - half_w) and img[y_lo - 1, x] > 0 and f[y_lo - 1, x] > 0.15 * val:
-                    y_lo -= 1
-                y_hi = y0
-                while y_hi < min(h - 1, y0 + half_w) and img[y_hi + 1, x] > 0 and f[y_hi + 1, x] > 0.15 * val:
-                    y_hi += 1
-                wt = f[y_lo : y_hi + 1, x]
-                idx = np.arange(y_lo, y_hi + 1, dtype=np.float32)
-                ysub = float((wt * idx).sum() / max(float(wt.sum()), 1e-6))
-                cdict[x] = (ysub, val)
-        if len(cdict) < min_span:
+        xs_s = np.array(sorted(col_map.keys()), dtype=np.int32)
+        ys_s = np.array([col_map[int(x)] for x in xs_s], dtype=np.float64)
+        # 5-tap median spike rejection
+        n_pts = len(xs_s)
+        meds = np.empty(n_pts, dtype=np.float64)
+        for idx_i in range(n_pts):
+            meds[idx_i] = np.median(ys_s[max(0, idx_i - 2) : min(n_pts, idx_i + 3)])
+        keep_m = np.abs(ys_s - meds) <= 1.5 * s
+        if int(keep_m.sum()) < min_span:
             continue
-        xs_s = sorted(cdict.keys())
-        ys_s = np.array([cdict[x][0] for x in xs_s], dtype=np.float64)
-        keep_x: list[int] = []
-        keep_y: list[float] = []
-        for idx_i, x in enumerate(xs_s):
-            lo_i = max(0, idx_i - 2)
-            hi_i = min(len(ys_s), idx_i + 3)
-            if abs(ys_s[idx_i] - float(np.median(ys_s[lo_i:hi_i]))) <= 1.5 * s:
-                keep_x.append(x)
-                keep_y.append(ys_s[idx_i])
-        if len(keep_x) < min_span:
-            continue
-        kx = np.array(keep_x, dtype=np.float64)
-        ky = np.array(keep_y, dtype=np.float64)
-        clean: dict[int, float] = {}
-        for x in keep_x:
-            dx = kx - x
-            near = np.abs(dx) <= 3.0 * s
-            w_g = np.exp(-0.5 * (dx[near] / (1.5 * s)) ** 2)
-            clean[x] = float((ky[near] * w_g).sum() / w_g.sum())
-        curves.append(clean)
+        kx = xs_s[keep_m].astype(np.float64)
+        ky = ys_s[keep_m]
+        dx = kx[:, None] - kx[None, :]
+        near = np.abs(dx) <= 3.0 * s
+        w_g = np.where(near, np.exp(-0.5 * (dx / (1.5 * s)) ** 2), 0.0)
+        ky_smooth = (w_g @ ky) / np.maximum(w_g.sum(axis=1), 1e-12)
+        curves.append(dict(zip(xs_s[keep_m].tolist(), ky_smooth.tolist())))
     return curves
 
 
@@ -950,6 +1088,27 @@ class IncrementalFuser:
             return self._add_laser_frame(a, b, rgb_bgr, idx)
 
         markers_3d = np.empty((0, 3), dtype=np.float64)
+        if b is not None and b.ndim == 2:
+            ml_ff, _ = _detect_markers_and_mask(b)
+            if ml_ff:
+                h_d, w_d = a.shape[:2]
+                fx = self.calib.camera_matrix_l[0][0] * (w_d / float(self.calib.width))
+                fy = self.calib.camera_matrix_l[1][1] * (h_d / float(self.calib.height))
+                cx0 = self.calib.camera_matrix_l[0][2] * (w_d / float(self.calib.width))
+                cy0 = self.calib.camera_matrix_l[1][2] * (h_d / float(self.calib.height))
+                m_pts: list[list[float]] = []
+                for mx, my, _ in ml_ff:
+                    ix, iy = int(round(mx)), int(round(my))
+                    if 2 <= ix < w_d - 2 and 2 <= iy < h_d - 2:
+                        patch = a[iy - 2 : iy + 3, ix - 2 : ix + 3]
+                        valid_z = patch[patch > 0].astype(np.float64) * 0.01
+                        valid_z = valid_z[(valid_z >= self.z_min_mm) & (valid_z <= self.z_max_mm)]
+                        if len(valid_z) >= 3:
+                            mz = float(np.median(valid_z))
+                            m_pts.append([(mx - cx0) * mz / fx, (my - cy0) * mz / fy, mz])
+                if m_pts:
+                    markers_3d = np.asarray(m_pts, dtype=np.float64)
+
         pcd = depth_to_open3d_pcd(
             a, b, self.calib, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm,
             rgb_bgr=rgb_bgr, rgb_calib=self.rgb_calib,
@@ -987,19 +1146,32 @@ class IncrementalFuser:
         target_ds = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size)
         target_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
 
-        reg_coarse = o3d.pipelines.registration.registration_icp(
-            pcd_ds,
-            target_ds,
-            max_correspondence_distance=8.0,
-            init=self.prev_transform,
-            estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-            criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=40),
-        )
+        init_t = self.prev_transform
+        marker_locked = False
+        if len(markers_3d) >= 4 and len(self.global_markers) >= 4:
+            aligned = _align_by_markers_ransac(
+                markers_3d, self.global_markers, init_transform=self.prev_transform, inlier_thresh_mm=3.5
+            )
+            if aligned is not None and aligned[1] >= 4 and aligned[2] <= 2.5:
+                init_t = aligned[0]
+                marker_locked = True
+
+        if not marker_locked:
+            reg_coarse = o3d.pipelines.registration.registration_icp(
+                pcd_ds,
+                target_ds,
+                max_correspondence_distance=8.0,
+                init=init_t,
+                estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+                criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=40),
+            )
+            init_t = reg_coarse.transformation
+
         reg_fine = o3d.pipelines.registration.registration_icp(
             pcd_ds,
             target_ds,
-            max_correspondence_distance=3.0,
-            init=reg_coarse.transformation,
+            max_correspondence_distance=2.0 if marker_locked else 3.0,
+            init=init_t,
             estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
         )
@@ -1020,6 +1192,9 @@ class IncrementalFuser:
         )
         if accepted:
             self.prev_transform = reg_fine.transformation
+            if len(markers_3d) >= 4:
+                t_m = (self.prev_transform[:3, :3] @ markers_3d.T).T + self.prev_transform[:3, 3]
+                self._merge_markers(t_m)
             kf_delta = np.linalg.inv(self.last_kf_transform) @ self.prev_transform
             kf_cos = float(np.clip((np.trace(kf_delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
             kf_deg = float(np.degrees(np.arccos(kf_cos)))
