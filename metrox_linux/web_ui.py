@@ -356,31 +356,31 @@ class ScannerSession:
             non_sat = ir_left[ir_left < 240]
             level = float(np.percentile(non_sat, 99.8)) if len(non_sat) > 500 else 0.0
             if sat_ratio > 0.035 or level > 235.0:
-                if new_gain > 5:
-                    new_gain = max(5, new_gain - 1)
+                if new_gain > 6:
+                    new_gain = max(6, new_gain - 1)
                 else:
-                    new_exp = max(1000, int(new_exp * 0.85))
+                    new_exp = max(1400, int(new_exp * 0.85))
             elif level < 130.0 and sat_ratio < 0.02:
                 if new_exp < 1800:
                     new_exp = min(1800, max(new_exp + 100, int(new_exp * 1.15)))
                 elif new_gain < 7:
                     new_gain = min(7, new_gain + 1)
         else:
-            # Exclude saturated retroreflective markers (>=240), but step down if the object itself blows out
-            sat_ratio = float((ir_left >= 240).mean())
-            obj = ir_left[(ir_left > 8) & (ir_left < 240)]
-            level = float(np.percentile(obj, 85)) if len(obj) > 200 else 0.0
+            # Exclude dark turntable (<=40) and saturated retroreflective markers (>=245)
+            sat_ratio = float((ir_left >= 245).mean())
+            obj = ir_left[(ir_left > 40) & (ir_left < 245)]
+            level = float(np.percentile(obj, 90)) if len(obj) > 200 else 0.0
             depth_nz = int((depth_u16 > 0).sum()) if depth_u16 is not None else 0
-            if sat_ratio > 0.08 or level > 155.0:
-                if new_gain > 4:
-                    new_gain = max(1, new_gain - 1)
+            if sat_ratio > 0.08 or level > 195.0:
+                if new_gain > 3:
+                    new_gain = max(3, new_gain - 1)
                 else:
-                    new_exp = max(700, int(new_exp * 0.85))
-            elif sat_ratio < 0.05 and (level < 85.0 or depth_nz < 10000):
-                if new_exp < 1400:
-                    new_exp = min(1800, max(new_exp + 150, int(new_exp * 1.2)))
-                elif new_gain < 8:
-                    new_gain = min(8, new_gain + 1)
+                    new_exp = max(600, int(new_exp * 0.85))
+            elif sat_ratio < 0.05 and (level < 110.0 or depth_nz < 10000):
+                if new_exp < 1100:
+                    new_exp = min(1100, max(new_exp + 50, int(new_exp * 1.1)))
+                elif new_gain < 5:
+                    new_gain = min(5, new_gain + 1)
 
         if new_exp != self.exposure or new_gain != self.gain:
             self.exposure = new_exp
@@ -432,7 +432,7 @@ class ScannerSession:
                 f"{self.last_points} pts"
             )
             if self.mode != "laser":
-                time.sleep(0.15)
+                time.sleep(0.03)
 
     def start_scan(
         self,
@@ -497,7 +497,7 @@ class ScannerSession:
                     if fuser.mode == "laser":
                         p_depth = 9 if self._use_2mp() else 8
                         mesh = build_poisson_mesh(
-                            pcd, depth=p_depth, density_quantile=0.005, max_dist_mm=9.0, smooth_iters=6
+                            pcd, depth=p_depth, density_quantile=0.005, max_dist_mm=4.0, smooth_iters=12
                         )
                     else:
                         mesh = build_poisson_mesh(pcd, depth=9)

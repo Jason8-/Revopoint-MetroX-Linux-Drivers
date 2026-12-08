@@ -268,8 +268,8 @@ def _match_markers_raw(
 def _extract_laser_curves(
     img: np.ndarray,
     exclude_mask: Optional[np.ndarray] = None,
-    thresh: float = 30.0,
-    min_raw: int = 40,
+    thresh: float = 22.0,
+    min_raw: int = 30,
 ) -> list[dict[int, float]]:
     """Extract smooth sub-pixel vertical laser curves {x: y_subpixel} immune to ISP zero flanks."""
     import cv2
@@ -447,7 +447,7 @@ def laser_pair_with_markers(
     ir_left: np.ndarray,
     ir_right: np.ndarray,
     calib: StereoCalibration,
-    thresh: int = 30,
+    thresh: int = 22,
     z_min_mm: float = 120.0,
     z_max_mm: float = 550.0,
     rgb_bgr: Optional[np.ndarray] = None,
@@ -496,7 +496,7 @@ def laser_pair_to_open3d_pcd(
     ir_left: np.ndarray,
     ir_right: np.ndarray,
     calib: StereoCalibration,
-    thresh: int = 30,
+    thresh: int = 22,
     z_min_mm: float = 120.0,
     z_max_mm: float = 550.0,
 ):
@@ -730,7 +730,7 @@ class IncrementalFuser:
         self,
         calib: StereoCalibration,
         voxel_size: float = 0.8,
-        min_fitness: float = 0.45,
+        min_fitness: float = 0.35,
         z_min_mm: float = 120.0,
         z_max_mm: float = 550.0,
         remove_plane: bool = True,
@@ -983,7 +983,7 @@ class IncrementalFuser:
         reg_fine = o3d.pipelines.registration.registration_icp(
             pcd_ds,
             target_ds,
-            max_correspondence_distance=2.0,
+            max_correspondence_distance=3.0,
             init=reg_coarse.transformation,
             estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
@@ -999,7 +999,7 @@ class IncrementalFuser:
         step_deg = float(np.degrees(np.arccos(cos_ang)))
         accepted = (
             reg_fine.fitness >= self.min_fitness
-            and reg_fine.inlier_rmse <= 1.0
+            and reg_fine.inlier_rmse <= 1.2
             and step_trans <= 12.0
             and step_deg <= 12.0
         )
@@ -1163,6 +1163,62 @@ class IncrementalFuser:
                             if len(keep_ids) > 0:
                                 pcd = pcd.select_by_index(np.nonzero(np.isin(labels, keep_ids))[0])
                 if len(pcd.points) >= 10:
+                    # 2-pass quadratic MLS projection collapses cross-laser Z noise while preserving curvature
+                    if len(pcd.points) >= 100:
+                        mls_pts = np.asarray(pcd.points, dtype=np.float64).copy()
+                        for _ in range(2):
+                            tmp_pcd = o3d.geometry.PointCloud()
+                            tmp_pcd.points = o3d.utility.Vector3dVector(mls_pts)
+                            mls_tree = o3d.geometry.KDTreeFlann(tmp_pcd)
+                            new_pts = mls_pts.copy()
+                            keep_mls = np.ones(len(mls_pts), dtype=bool)
+                            for pi in range(len(mls_pts)):
+                                _, n_idx, n_d2 = mls_tree.search_radius_vector_3d(mls_pts[pi], 2.0)
+                                if len(n_idx) < 10:
+                                    _, n_idx, n_d2 = mls_tree.search_knn_vector_3d(mls_pts[pi], min(14, len(mls_pts)))
+                                if len(n_idx) < 6:
+                                    continue
+                                nb = mls_pts[n_idx]
+                                w = np.exp(-np.asarray(n_d2, dtype=np.float64) / (2.0 * 1.0 * 1.0))
+                                w_sum = float(w.sum())
+                                if w_sum <= 1e-12:
+                                    continue
+                                w /= w_sum
+                                ctr = (nb * w[:, None]).sum(axis=0)
+                                diff = nb - ctr
+                                _, _, vh_m = np.linalg.svd((diff * w[:, None]).T @ diff, full_matrices=False)
+                                loc = diff @ vh_m.T
+                                u_m, v_m, z_m = loc[:, 0], loc[:, 1], loc[:, 2]
+                                mat_a = np.column_stack((u_m * u_m, u_m * v_m, v_m * v_m, u_m, v_m, np.ones_like(u_m)))
+                                mat_aw = mat_a * np.sqrt(w)[:, None]
+                                coef, *_ = np.linalg.lstsq(
+                                    mat_aw.T @ mat_aw + 1e-4 * np.eye(6), mat_aw.T @ (z_m * np.sqrt(w)), rcond=None
+                                )
+                                q_m = (mls_pts[pi] - ctr) @ vh_m.T
+                                z_fit = (
+                                    coef[0] * q_m[0] ** 2
+                                    + coef[1] * q_m[0] * q_m[1]
+                                    + coef[2] * q_m[1] ** 2
+                                    + coef[3] * q_m[0]
+                                    + coef[4] * q_m[1]
+                                    + coef[5]
+                                )
+                                if abs(q_m[2] - z_fit) > 1.2:
+                                    keep_mls[pi] = False
+                                else:
+                                    new_pts[pi] = ctr + np.array([q_m[0], q_m[1], z_fit]) @ vh_m
+                            mls_pts = new_pts[keep_mls]
+                            if len(mls_pts) < 50:
+                                break
+                        if len(mls_pts) >= 50:
+                            if pcd.has_colors():
+                                col_tree = o3d.geometry.KDTreeFlann(pcd)
+                                old_cols = np.asarray(pcd.colors)
+                                mls_cols = np.array([old_cols[col_tree.search_knn_vector_3d(p, 1)[1][0]] for p in mls_pts])
+                                pcd.points = o3d.utility.Vector3dVector(mls_pts)
+                                pcd.colors = o3d.utility.Vector3dVector(mls_cols)
+                            else:
+                                pcd.points = o3d.utility.Vector3dVector(mls_pts)
                     pcd.estimate_normals(
                         o3d.geometry.KDTreeSearchParamHybrid(radius=max(2.6, self.voxel_size * 8.0), max_nn=40)
                     )
