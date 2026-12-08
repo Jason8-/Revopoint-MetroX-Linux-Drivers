@@ -259,7 +259,7 @@ class ScannerSession:
         self.high_res = False
         self.rgb_color = True
         self.manual = False
-        self.exposure = 1400
+        self.exposure = 1200
         self.gain = 6
         self.scanning = False
         self.fusing = False
@@ -480,16 +480,20 @@ class ScannerSession:
             obj = ir_left[(ir_left > 40) & (ir_left < 250)]
             level = float(np.percentile(obj, 90)) if len(obj) > 200 else 0.0
             depth_nz = int((depth_u16 > 0).sum()) if depth_u16 is not None else 0
+            # Keep gain >= 5 so the onboard structured-light decoder retains full depth density;
+            # adjust exposure first for IR brightness and raise gain when brightness is OK but depth is sparse.
             if sat_ratio > 0.04 or level > 195.0:
-                if new_gain > 3:
-                    new_gain = max(3, new_gain - 1)
-                else:
+                if new_exp > 600:
                     new_exp = max(600, int(new_exp * 0.85))
-            elif sat_ratio < 0.02 and (level < 135.0 or depth_nz < 15000):
-                if new_exp < 2400:
-                    new_exp = min(2400, max(new_exp + 150, int(new_exp * 1.15)))
+                elif new_gain > 5:
+                    new_gain = max(5, new_gain - 1)
+            elif sat_ratio < 0.02 and level < 135.0:
+                if new_exp < 1800:
+                    new_exp = min(1800, max(new_exp + 150, int(new_exp * 1.15)))
                 elif new_gain < 8:
                     new_gain = min(8, new_gain + 1)
+            elif sat_ratio < 0.02 and depth_nz < 15000 and new_gain < 8:
+                new_gain = min(8, new_gain + 1)
 
         if new_exp != self.exposure or new_gain != self.gain:
             self.exposure = new_exp
@@ -688,7 +692,7 @@ class ScannerSession:
                         if pending[0] == "laser" and prev_mode != "laser" and not self.manual:
                             exp_use, gain_use = (2000, 7) if new_hr else (1400, 6)
                         elif pending[0] != "laser" and prev_mode == "laser" and not self.manual:
-                            exp_use, gain_use = 1400, 6
+                            exp_use, gain_use = 1200, 6
                         else:
                             exp_use, gain_use = pending[1], pending[2]
                         self._apply_hardware(pending[0], exp_use, gain_use, high_res=new_hr)
