@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,9 +26,14 @@ from .bluetooth import (
     RevopointTurntableClient,
     compute_adaptive_speed,
 )
-from .calibration import RgbCalibration, load_rgb_calibration, parse_camparam_yaml
+from .calibration import (
+    RgbCalibration,
+    load_factory_rectify_rotations,
+    load_rgb_calibration,
+    parse_camparam_yaml,
+)
 from .device import MetroXDevice, find_v4l2_devices, preisp_cmd
-from .scanner import IncrementalFuser, build_poisson_mesh
+from .scanner import IncrementalFuser, build_poisson_mesh, classify_laser_bank, rectify_laser_pair
 
 
 def _normalize_mode(mode: str, high_res: Optional[bool] = None) -> tuple[str, bool]:
@@ -139,7 +145,7 @@ HTML_PAGE = """<!DOCTYPE html>
       </select>
       <div id="ttBanner" class="track-banner">Turntable: Not Connected</div>
       <label class="check-row"><input id="ttManual" type="checkbox" onchange="applyTurntable()"> Manual Turntable Control</label>
-      <label class="check-row"><input id="ttAutoTilt" type="checkbox" checked onchange="applyTurntable()"> Auto-Tilt Sweep (&plusmn;12&deg;)</label>
+      <label class="check-row"><input id="ttAutoTilt" type="checkbox" checked onchange="applyTurntable()"> Auto-Tilt Sweep (+6&deg; / -5&deg;)</label>
       <label>Speed (sec/rev, lower = faster): <span id="ttSpeedVal">36</span>s</label>
       <input id="ttSpeed" type="range" min="18" max="90" step="2" value="36" disabled
              oninput="ttSpeedVal.textContent=this.value">
@@ -411,8 +417,8 @@ setInterval(async () => {
     const modeKey = s.mode_key || (s.mode === 'laser' ? (s.high_res ? 'laser-2mp' : 'laser-800') : 'full-field');
     if (document.activeElement !== elMode || busy) elMode.value = modeKey;
     elMode.disabled = busy;
-    elRgbColor.disabled = busy || modeKey === 'laser-2mp';
-    elRgbHint.textContent = modeKey === 'laser-2mp' ? '(paused in 2MP)' : '';
+    elRgbColor.disabled = busy || modeKey !== 'full-field';
+    elRgbHint.textContent = modeKey !== 'full-field' ? '(paused in Laser)' : '';
     elManual.disabled = s.fusing || st === 'switching' || st === 'recovering';
     elBtnApply.disabled = s.fusing || st === 'switching' || st === 'recovering';
     elBtnReset.disabled = !!(s.scanning || s.fusing || st === 'switching' || st === 'recovering' || st === 'tuning');
@@ -501,7 +507,12 @@ refreshHistory();
 class ScannerSession:
     """Thread-safe controller owning the MetroX HID handle and V4L2 video stream."""
 
-    def __init__(self, out_dir: str = "scan_out", calib_path: str = "calib/camparam.yaml") -> None:
+    def __init__(
+        self,
+        out_dir: str = "scan_out",
+        calib_path: str = "calib/camparam.yaml",
+        turntable_config_path: Optional[Path] = None,
+    ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.calib_path = Path(calib_path)
@@ -521,6 +532,8 @@ class ScannerSession:
         self.last_points = 0
         self.last_tris = 0
         self.latest_jpeg: Optional[bytes] = None
+        self._jpeg_cond = threading.Condition()
+        self._jpeg_seq = 0
         self.latest_rgb_bgr: Optional[np.ndarray] = None
         self._live_preview: tuple[list, list] = ([], [])
         self._pause_rgb = False
@@ -532,10 +545,14 @@ class ScannerSession:
         self._consec_read_fails = 0
         self._recovering = False
         self.fps: float = 0.0
+        self.scan_fps: float = 0.0
         self._last_frame_ts: float = 0.0
         self._pending_config: Optional[tuple] = None
         self._config_event = threading.Event()
         self._scan_frame_queue: deque[tuple] = deque(maxlen=4)
+        self._laser_slot_bs: Optional[tuple] = None
+        self._laser_slot_sl: Optional[tuple] = None
+        self._laser_next_bank: str = "\\"
         self._fuser: Optional[IncrementalFuser] = None
         self._scan_thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
@@ -546,10 +563,14 @@ class ScannerSession:
         self._dev: Optional[MetroXDevice] = None
         self._cap = None
         self._calib = None
+        self._factory_r1_r2 = None
         self._rgb_calib: Optional[RgbCalibration] = None
         self._pending_reset = False
         self._reset_event = threading.Event()
-        self._turntable = RevopointTurntableClient(config_path=self.out_dir.parent / ".turntable.json")
+        tt_cfg = turntable_config_path if turntable_config_path is not None else (self.out_dir.parent / ".turntable.json")
+        self._turntable = RevopointTurntableClient(config_path=tt_cfg)
+        self._tt_user_disconnected: bool = False
+        self._tt_tilt_cancel_gen: int = 0
         self.tt_manual: bool = False
         self.tt_auto_tilt: bool = True
         self.tt_speed: float = 36.0
@@ -571,26 +592,29 @@ class ScannerSession:
         if self._cap is not None:
             self._cap.release()
             self._cap = None
-        w = 1600 if self._use_2mp() else 800
-        h = 2400 if self._use_2mp() else 1200
+        is_laser = self.mode == "laser"
+        w = 1600 if is_laser else 800
+        h = 1200
+        fourcc = "YUY2" if is_laser else "Y16 "
         cap = cv2.VideoCapture(self._depth_dev, cv2.CAP_V4L2)
         if not cap.isOpened():
             self.camera_state = "error"
             raise RuntimeError(f"Failed to open {self._depth_dev}")
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"Y16 "))
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         for _ in range(1):
             cap.read()
-        if self.mode == "laser" and self._dev is not None:
+        if is_laser and self._dev is not None:
             laser_active = self.scanning or self.manual or self._laser_warmup
             self._dev.activate_laser_stream(
                 exposure_us=self.exposure,
                 gain=self.gain,
                 laser_on=laser_active,
-                gain_reg="0x40" if self._use_2mp() else "0x10",
+                gain_reg="0x10",
+                b07=58,
             )
             time.sleep(0.25)
             cap.read()
@@ -684,7 +708,10 @@ class ScannerSession:
         if not self.calib_path.exists():
             self._dev.download_calibration(self.calib_path.parent)
         self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
+        self._factory_r1_r2 = load_factory_rectify_rotations(self.calib_path.parent, self._calib)
         self._rgb_calib = load_rgb_calibration(self.calib_path.parent)
+        self._dev.soft_reset_device(800, 600)
+        time.sleep(0.1)
         self._apply_hardware(self.mode, self.exposure, self.gain, self.high_res)
         time.sleep(0.15)
         try:
@@ -697,16 +724,26 @@ class ScannerSession:
 
         self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._capture_thread.start()
-        if self._rgb_dev and not self._use_2mp():
+        if self._rgb_dev and self.mode != "laser":
             time.sleep(0.1)
         if self._rgb_dev:
             self._rgb_thread = threading.Thread(target=self._rgb_loop, daemon=True)
             self._rgb_thread.start()
+        threading.Thread(target=self._bt_auto_connect_worker, daemon=True).start()
+
+    def _bt_auto_connect_worker(self) -> None:
+        if self._stop_flag or self._tt_user_disconnected or self._turntable.connected:
+            return
+        if self._turntable.auto_connect_saved(timeout_s=10.0):
+            self.tt_tilt = 0.0
+            self.tt_spinning = False
+            self.tt_paused_tracking = False
+            self._tt_tilt_target = 0.0
 
     def stop(self) -> None:
         self.scanning = False
         self._stop_flag = True
-        was_2mp = self._use_2mp()
+        was_laser = (self.mode == "laser")
         if self._capture_thread is not None and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=3.0)
         if self._rgb_thread is not None and self._rgb_thread.is_alive():
@@ -716,7 +753,7 @@ class ScannerSession:
             self._cap = None
         if self._dev is not None:
             try:
-                if was_2mp:
+                if was_laser:
                     self._dev.soft_reset_device(800, 600)
                 self._dev.shell(preisp_cmd(0x48D, 0))
                 self._dev.shell(preisp_cmd(0x484, 0))
@@ -724,9 +761,10 @@ class ScannerSession:
                 self._dev.shell("echo s 0xb01 0 > /dev/rk_preisp")
             except Exception:
                 pass
+            if was_laser:
+                self._reset_uvc_format_yuy2()
             self._dev.close()
-        if was_2mp:
-            self._reset_uvc_format_yuy2()
+            self._dev = None
         try:
             self._turntable.shutdown()
         except Exception:
@@ -736,17 +774,46 @@ class ScannerSession:
         return self._turntable.scan_devices(timeout_s=timeout_s)
 
     def bt_connect(self, address: str, name: Optional[str] = None) -> bool:
+        self._tt_user_disconnected = False
         ok = self._turntable.connect(address, name=name)
         if ok:
             self.tt_tilt = 0.0
             self.tt_spinning = False
             self.tt_paused_tracking = False
+            self._tt_tilt_target = 0.0
         return ok
 
     def bt_disconnect(self) -> None:
+        self._tt_user_disconnected = True
+        self._tt_tilt_cancel_gen += 1
         self.tt_spinning = False
         self.tt_paused_tracking = False
         self._turntable.disconnect()
+
+    def _smooth_tilt_to_zero(self) -> None:
+        """Gently step turntable tilt back toward 0 deg at 1 deg/s so the bust cannot be knocked off."""
+        gen = self._tt_tilt_cancel_gen
+
+        def _ramp() -> None:
+            while (
+                not self._stop_flag
+                and gen == self._tt_tilt_cancel_gen
+                and self._turntable.connected
+                and not self.scanning
+                and not self.tt_manual
+                and abs(self.tt_tilt) >= 0.5
+            ):
+                nxt = (
+                    min(0.0, round(self.tt_tilt + 1.0, 1))
+                    if self.tt_tilt < 0.0
+                    else max(0.0, round(self.tt_tilt - 1.0, 1))
+                )
+                self._turntable.set_tilt(nxt)
+                self.tt_tilt = nxt
+                self._tt_tilt_target = nxt
+                time.sleep(1.0)
+
+        threading.Thread(target=_ramp, daemon=True).start()
 
     def configure_turntable(
         self,
@@ -770,8 +837,10 @@ class ScannerSession:
         if tilt is not None:
             tl = max(TILT_MIN_DEG, min(TILT_MAX_DEG, float(tilt)))
             if abs(tl - self.tt_tilt) > 0.25 or action is None:
+                self._tt_tilt_cancel_gen += 1
                 self._turntable.set_tilt(tl)
                 self.tt_tilt = tl
+                self._tt_tilt_target = tl
         if action == "start":
             self._turntable.set_rotation_speed(self.tt_speed)
             self._turntable.start_rotation(3600.0)
@@ -786,8 +855,10 @@ class ScannerSession:
             self.tt_spinning = False
             self.tt_paused_tracking = False
         elif action == "home_tilt":
+            self._tt_tilt_cancel_gen += 1
             self._turntable.home_tilt()
             self.tt_tilt = 0.0
+            self._tt_tilt_target = 0.0
 
     def _turntable_auto_step(self) -> None:
         """Automated turntable control: pause & step tilt back on tracking loss, resume on recovery, adapt speed."""
@@ -796,6 +867,7 @@ class ScannerSession:
         now = time.monotonic()
         ts = self._fuser.tracking_state
         missed = self._fuser.missed_streak
+        eff_fps = self.scan_fps if self.scan_fps > 0.2 else self.fps
 
         tracking_lost = (ts in ("degraded", "lost") and missed >= 2) or ts == "lost"
         tracking_restored = ts in ("ok", "recovered") and missed == 0
@@ -810,7 +882,7 @@ class ScannerSession:
                 self.tt_paused_tracking = True
                 self._tt_tilt_target = self.tt_tilt
                 self._tt_last_tilt_recover_ts = now
-            elif abs(self.tt_tilt) >= 0.5 and (now - self._tt_last_tilt_recover_ts) >= 0.8:
+            elif abs(self.tt_tilt) >= 0.5 and (now - self._tt_last_tilt_recover_ts) >= 1.0:
                 next_tilt = (
                     min(0.0, round(self.tt_tilt + 1.0, 1))
                     if self.tt_tilt < 0.0
@@ -824,7 +896,7 @@ class ScannerSession:
             return
 
         if self.tt_paused_tracking and tracking_restored:
-            target_s = compute_adaptive_speed(self.fps, self.mode, self.high_res)
+            target_s = compute_adaptive_speed(eff_fps, self.mode, self.high_res)
             self._turntable.set_rotation_speed(target_s)
             self._turntable.start_rotation(3600.0)
             self.tt_speed = target_s
@@ -835,7 +907,7 @@ class ScannerSession:
             return
 
         if self.tt_spinning and ts in ("ok", "recovered") and (now - self._tt_last_speed_ts) >= 1.5:
-            target_s = compute_adaptive_speed(self.fps, self.mode, self.high_res)
+            target_s = compute_adaptive_speed(eff_fps, self.mode, self.high_res)
             if abs(target_s - self.tt_speed) >= 4.0:
                 self._turntable.set_rotation_speed(target_s)
                 self.tt_speed = target_s
@@ -843,7 +915,7 @@ class ScannerSession:
 
         if self.tt_auto_tilt and self.tt_spinning and ts == "ok":
             if abs(self._tt_tilt_target - self.tt_tilt) >= 0.5:
-                if (now - self._tt_last_tilt_ts) >= 0.6:
+                if (now - self._tt_last_tilt_ts) >= 1.0:
                     delta = self._tt_tilt_target - self.tt_tilt
                     step = 1.0 if delta > 0.0 else -1.0
                     next_tilt = (
@@ -854,9 +926,9 @@ class ScannerSession:
                     self._turntable.set_tilt(next_tilt)
                     self.tt_tilt = next_tilt
                     self._tt_last_tilt_ts = now
-            elif (now - self._tt_last_tilt_ts) >= 7.0:
+            elif (now - self._tt_last_tilt_ts) >= 12.0:
                 self._tt_tilt_idx = (self._tt_tilt_idx + 1) % 4
-                self._tt_tilt_target = (0.0, 12.0, 0.0, -10.0)[self._tt_tilt_idx]
+                self._tt_tilt_target = (0.0, 6.0, 0.0, -5.0)[self._tt_tilt_idx]
                 self._tt_last_tilt_ts = now
 
     def _apply_hardware(self, mode: str, exposure: int, gain: int, high_res: Optional[bool] = None) -> None:
@@ -870,12 +942,14 @@ class ScannerSession:
             if mode == "laser":
                 laser_active = self.scanning or self.manual or self._laser_warmup
                 self._dev.configure_laser(
-                    width=w,
-                    height=h,
+                    width=1600,
+                    height=1200,
                     exposure_us=exposure,
                     gain=gain,
                     laser_on=laser_active,
                     keep_stream=True,
+                    gain_reg="0x10",
+                    b07=58,
                 )
             else:
                 self._dev.configure_full_field(width=w, height=h, exposure_us=exposure, gain=gain, projector=True)
@@ -910,16 +984,10 @@ class ScannerSession:
             sat_ratio = float((ir_left >= 254).mean())
             level = float(np.percentile(ir_left, 99.7))
             med = float(np.median(ir_left))
-            if self._use_2mp():
-                min_gain, max_gain = 4, 6
-                min_exp, max_exp = 900, 1500
-                sat_hi = 0.025
-                med_hi = 24.0
-            else:
-                min_gain, max_gain = 3, 5
-                min_exp, max_exp = 650, 1200
-                sat_hi = 0.010
-                med_hi = 18.0
+            min_gain, max_gain = 3, 6
+            min_exp, max_exp = 600, 1400
+            sat_hi = 0.015
+            med_hi = 22.0
             over_bright = sat_ratio > sat_hi or med > med_hi
             if over_bright:
                 if new_gain > min_gain:
@@ -986,33 +1054,65 @@ class ScannerSession:
         return removed
 
     def _scan_worker(self) -> None:
+        last_t = time.monotonic()
         while self.scanning and not self._stop_flag:
             frame = None
             with self.lock:
-                if self._scan_frame_queue:
+                if self.mode == "laser":
+                    pref = self._laser_next_bank
+                    if pref == "\\":
+                        if self._laser_slot_bs is not None:
+                            frame = self._laser_slot_bs
+                            self._laser_slot_bs = None
+                            self._laser_next_bank = "/"
+                        elif self._laser_slot_sl is not None:
+                            frame = self._laser_slot_sl
+                            self._laser_slot_sl = None
+                            self._laser_next_bank = "\\"
+                    else:
+                        if self._laser_slot_sl is not None:
+                            frame = self._laser_slot_sl
+                            self._laser_slot_sl = None
+                            self._laser_next_bank = "\\"
+                        elif self._laser_slot_bs is not None:
+                            frame = self._laser_slot_bs
+                            self._laser_slot_bs = None
+                            self._laser_next_bank = "/"
+                    if frame is None and self._scan_frame_queue:
+                        frame = self._scan_frame_queue.popleft()
+                elif self._scan_frame_queue:
                     frame = self._scan_frame_queue.popleft()
             if frame is None or self._fuser is None:
                 time.sleep(0.005 if self.mode == "laser" else 0.03)
                 continue
-            _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1], rgb_bgr=frame[2], ir_right=frame[3])
-            self._turntable_auto_step()
-            self.captured_frames = self._fuser.frame_count
-            self.accepted_frames = self._fuser.accepted_count
-            self.last_points = len(self._fuser.global_pcd.points)
-            if self.last_points > 0:
-                pts_np = np.asarray(self._fuser.global_pcd.points)
-                step = max(1, len(pts_np) // 12000)
-                sub_p = pts_np[::step]
-                sub_p = np.round(sub_p - sub_p.mean(axis=0), 1)
-                cols_hex: list[str] = []
-                if self._fuser.global_pcd.has_colors():
-                    cols_np = (np.asarray(self._fuser.global_pcd.colors)[::step] * 255.0).clip(0, 255).astype(np.uint8)
-                    cols_hex = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in cols_np.tolist()]
-                self._live_preview = (sub_p.tolist(), cols_hex)
-            self.last_message = (
-                f"Scanning ({self.mode}): {self.accepted_frames}/{self.captured_frames} frames, "
-                f"{self.last_points} pts"
-            )
+            try:
+                _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1], rgb_bgr=frame[2], ir_right=frame[3])
+                now_w = time.monotonic()
+                dt_w = max(1e-3, now_w - last_t)
+                last_t = now_w
+                inst_s = min(60.0, 1.0 / dt_w)
+                self.scan_fps = inst_s if self.scan_fps <= 0.0 else (0.80 * self.scan_fps + 0.20 * inst_s)
+                self._turntable_auto_step()
+                self.captured_frames = self._fuser.frame_count
+                self.accepted_frames = self._fuser.accepted_count
+                self.last_points = len(self._fuser.global_pcd.points)
+                if self.last_points > 0:
+                    pts_np = np.asarray(self._fuser.global_pcd.points)
+                    step = max(1, len(pts_np) // 12000)
+                    sub_p = pts_np[::step]
+                    sub_p = np.round(sub_p - sub_p.mean(axis=0), 1)
+                    cols_hex: list[str] = []
+                    if self._fuser.global_pcd.has_colors():
+                        cols_np = (np.asarray(self._fuser.global_pcd.colors)[::step] * 255.0).clip(0, 255).astype(np.uint8)
+                        cols_hex = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in cols_np.tolist()]
+                    self._live_preview = (sub_p.tolist(), cols_hex)
+                self.last_message = (
+                    f"Scanning ({self.mode}): {self.accepted_frames}/{self.captured_frames} frames, "
+                    f"{self.last_points} pts"
+                )
+            except Exception as exc:
+                self.last_message = f"Scan frame error: {exc}"
+                traceback.print_exc(file=sys.stderr)
             if self.mode != "laser":
                 time.sleep(0.03)
 
@@ -1049,7 +1149,12 @@ class ScannerSession:
             self._laser_warmup = False
         need_laser_on = False
         with self.lock:
+            self._tt_tilt_cancel_gen += 1
             self._scan_frame_queue.clear()
+            self._laser_slot_bs = None
+            self._laser_slot_sl = None
+            self._laser_next_bank = "\\"
+            self.scan_fps = 0.0
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             voxel = (0.15 if self._use_2mp() else 0.25) if self.mode == "laser" else 0.40
             rcal = self._rgb_calib if self.rgb_color else None
@@ -1066,8 +1171,10 @@ class ScannerSession:
             self.last_message = f"Scanning ({self.mode}, {self._current_scan_id})..."
         if need_laser_on and self._dev is not None:
             self._dev.set_laser_enabled(True)
+        if not self._turntable.connected and not self._tt_user_disconnected:
+            self._turntable.auto_connect_saved(timeout_s=6.0)
         if self._turntable.connected and not self.tt_manual:
-            init_s = compute_adaptive_speed(self.fps, self.mode, self.high_res)
+            init_s = compute_adaptive_speed(self.scan_fps if self.scan_fps > 0.2 else self.fps, self.mode, self.high_res)
             self._turntable.set_rotation_speed(init_s)
             self._turntable.start_rotation(3600.0)
             self.tt_speed = init_s
@@ -1102,8 +1209,7 @@ class ScannerSession:
                 self.tt_spinning = False
             self.tt_paused_tracking = False
             if not self.tt_manual and self.tt_auto_tilt and abs(self.tt_tilt) > 0.5:
-                self._turntable.home_tilt()
-                self.tt_tilt = 0.0
+                self._smooth_tilt_to_zero()
 
         def _fuse() -> None:
             import open3d as o3d
@@ -1134,10 +1240,10 @@ class ScannerSession:
                     if fuser.mode != "laser" and tsdf_mesh is not None and len(tsdf_mesh.triangles) >= 500:
                         mesh = tsdf_mesh
                     elif fuser.mode == "laser":
-                        p_depth = 9 if self._use_2mp() else 8
-                        s_iters = 6
+                        p_depth = 10 if self._use_2mp() else 9
+                        s_iters = 3
                         mesh = build_poisson_mesh(
-                            pcd, depth=p_depth, density_quantile=0.003, max_dist_mm=5.0, smooth_iters=s_iters
+                            pcd, depth=p_depth, density_quantile=0.003, max_dist_mm=3.5, smooth_iters=s_iters
                         )
                     else:
                         mesh = build_poisson_mesh(pcd, depth=9)
@@ -1165,6 +1271,8 @@ class ScannerSession:
                 self._cap = None
                 time.sleep(0.15)
             self._scan_frame_queue.clear()
+            self._laser_slot_bs = None
+            self._laser_slot_sl = None
             try:
                 if self.mode == "laser":
                     self._reset_uvc_format_yuy2()
@@ -1201,7 +1309,7 @@ class ScannerSession:
                     time.sleep(0.15)
                     self._open_cap()
             time.sleep(0.1)
-            self._pause_rgb = self._use_2mp()
+            self._pause_rgb = (self.mode == "laser")
             self._consec_read_fails = 0
             self.camera_state = "ready"
             res_lbl = "1600x1200" if self._use_2mp() else "800x600"
@@ -1252,22 +1360,32 @@ class ScannerSession:
                 new_mode = prev_mode if (self.scanning or self.fusing) else pending[0]
                 new_hr = prev_hr if (self.scanning or self.fusing) else (bool(pending[4]) if pending[4] is not None else self.high_res)
                 new_2mp = bool(new_hr and new_mode == "laser")
-                if new_mode == prev_mode and new_2mp == prev_2mp and self._cap is not None and self._dev is not None:
+                if new_mode == prev_mode and self._cap is not None and self._dev is not None and (new_mode == "laser" or new_2mp == prev_2mp):
                     try:
+                        if new_mode == "laser" and new_2mp != prev_2mp:
+                            self.high_res = bool(new_hr)
+                            with self.lock:
+                                self._scan_frame_queue.clear()
+                                self._laser_slot_bs = None
+                                self._laser_slot_sl = None
+                            if not self.manual:
+                                self.exposure, self.gain = 1100, 5
+                                self._dev.set_exposure_gain(self.exposure, self.gain)
                         if self.mode == "laser":
                             self._dev.set_laser_enabled(self.scanning or self.manual or self._laser_warmup)
                         if self.manual:
                             self.exposure = pending[1]
                             self.gain = pending[2]
                             self._dev.set_exposure_gain(pending[1], pending[2])
+                        res_lbl = "1600x1200" if self._use_2mp() else "800x600"
                         self.last_message = (
-                            f"Updated {self.mode} ({'manual' if self.manual else 'auto'}, "
+                            f"Updated {self.mode} {res_lbl} ({'manual' if self.manual else 'auto'}, "
                             f"exp={self.exposure}us, gain={self.gain})"
                         )
                     except Exception as exc:
                         self.last_message = f"Config update failed: {exc}"
                     finally:
-                        self._pause_rgb = self._use_2mp()
+                        self._pause_rgb = (self.mode == "laser")
                         self._config_event.set()
                 elif not (self.scanning or self.fusing):
                     self.camera_state = "switching"
@@ -1278,13 +1396,15 @@ class ScannerSession:
                         self._cap = None
                         time.sleep(0.15)
                     self._scan_frame_queue.clear()
+                    self._laser_slot_bs = None
+                    self._laser_slot_sl = None
                     try:
                         if prev_mode == "laser":
                             self._reset_uvc_format_yuy2()
                         mode_changed = (new_mode != prev_mode) or (new_2mp != prev_2mp)
                         if not self.manual and mode_changed:
                             if new_mode == "laser":
-                                exp_use, gain_use = (1250, 5) if new_2mp else (950, 4)
+                                exp_use, gain_use = 1100, 5
                             else:
                                 exp_use, gain_use = 1350, 8
                         else:
@@ -1293,7 +1413,7 @@ class ScannerSession:
                         time.sleep(0.15)
                         self._open_cap()
                         time.sleep(0.1)
-                        self._pause_rgb = self._use_2mp()
+                        self._pause_rgb = (self.mode == "laser")
                         self.camera_state = "ready"
                     except Exception as exc:
                         self.camera_state = "error"
@@ -1323,24 +1443,54 @@ class ScannerSession:
                     inst_fps = min(120.0, 1.0 / dt_f)
                     self.fps = inst_fps if self.fps <= 0.0 else (0.85 * self.fps + 0.15 * inst_fps)
                 self._last_frame_ts = now_f
-                sw = 1600 if self._use_2mp() else 800
-                sh = 1200 if self._use_2mp() else 600
-                plane = sw * sh
-                arr = np.asarray(frame)
-                if arr.dtype != np.uint16 or arr.shape != (sh * 2, sw):
-                    arr = arr.view(np.uint16).reshape(sh * 2, sw)
-                depth_u16 = arr[:sh].copy()
-                raw_u8 = arr[sh : sh * 2].view(np.uint8).reshape(-1)
-                ir_left = raw_u8[:plane].reshape(sh, sw).copy()
-                ir_right = raw_u8[plane : plane * 2].reshape(sh, sw).copy()
-                self._auto_tune_exposure_gain(ir_left, depth_u16)
-
-                with self.lock:
-                    if self.scanning:
-                        rgb_snap = self.latest_rgb_bgr.copy() if (self.rgb_color and self.latest_rgb_bgr is not None) else None
-                        if self.mode == "laser":
-                            self._scan_frame_queue.append((ir_left, ir_right, rgb_snap, None))
-                        else:
+                if self.mode == "laser":
+                    raw_w, raw_h = 1600, 1200
+                    plane = raw_w * raw_h
+                    raw_u8 = np.asarray(frame).view(np.uint8).reshape(-1)
+                    if len(raw_u8) < plane * 2:
+                        continue
+                    raw_l = raw_u8[:plane].reshape(raw_h, raw_w)
+                    raw_r = raw_u8[plane : plane * 2].reshape(raw_h, raw_w)
+                    sw = 1600 if self._use_2mp() else 800
+                    sh = 1200 if self._use_2mp() else 600
+                    if self._calib is not None:
+                        ir_left, ir_right = rectify_laser_pair(
+                            raw_l, raw_r, self._calib, out_w=sw, out_h=sh, r1_r2=self._factory_r1_r2
+                        )
+                    elif sw != raw_w:
+                        ir_left = cv2.resize(raw_l, (sw, sh), interpolation=cv2.INTER_AREA)
+                        ir_right = cv2.resize(raw_r, (sw, sh), interpolation=cv2.INTER_AREA)
+                    else:
+                        ir_left = raw_l.copy()
+                        ir_right = raw_r.copy()
+                    depth_u16 = None
+                    bank = classify_laser_bank(ir_left)
+                    self._auto_tune_exposure_gain(ir_left, None)
+                    with self.lock:
+                        if self.scanning:
+                            rgb_snap = self.latest_rgb_bgr.copy() if (self.rgb_color and self.latest_rgb_bgr is not None) else None
+                            item = (ir_left, ir_right, rgb_snap, None)
+                            if bank == "\\":
+                                self._laser_slot_bs = item
+                            elif bank == "/":
+                                self._laser_slot_sl = item
+                            else:
+                                self._scan_frame_queue.append(item)
+                else:
+                    sw, sh = 800, 600
+                    plane = sw * sh
+                    arr = np.asarray(frame)
+                    if arr.dtype != np.uint16 or arr.shape != (sh * 2, sw):
+                        arr = arr.view(np.uint16).reshape(sh * 2, sw)
+                    depth_u16 = arr[:sh].copy()
+                    raw_u8 = arr[sh : sh * 2].view(np.uint8).reshape(-1)
+                    ir_left = raw_u8[:plane].reshape(sh, sw).copy()
+                    ir_right = raw_u8[plane : plane * 2].reshape(sh, sw).copy()
+                    bank = ""
+                    self._auto_tune_exposure_gain(ir_left, depth_u16)
+                    with self.lock:
+                        if self.scanning:
+                            rgb_snap = self.latest_rgb_bgr.copy() if (self.rgb_color and self.latest_rgb_bgr is not None) else None
                             self._scan_frame_queue.append((depth_u16, ir_left, rgb_snap, ir_right))
 
                 self._preview_tick += 1
@@ -1349,20 +1499,25 @@ class ScannerSession:
                 l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
                 if self.mode == "laser":
                     r_pane = cv2.cvtColor(ir_right, cv2.COLOR_GRAY2BGR)
+                    l_label = f"IR Left [{bank}]" if bank else "IR Left"
                     r_label = "IR Right (Stereo Laser)"
                 else:
                     d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
                     r_pane = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
+                    l_label = "IR Left"
                     r_label = "Onboard Depth"
                 if sw != 800:
                     l_bgr = cv2.resize(l_bgr, (800, 600))
                     r_pane = cv2.resize(r_pane, (800, 600))
-                cv2.putText(l_bgr, "IR Left", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
+                cv2.putText(l_bgr, l_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
                 cv2.putText(r_pane, r_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
                 preview = np.hstack((l_bgr, r_pane))
                 ok_j, jpg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
                 if ok_j:
-                    self.latest_jpeg = jpg.tobytes()
+                    with self._jpeg_cond:
+                        self.latest_jpeg = jpg.tobytes()
+                        self._jpeg_seq += 1
+                        self._jpeg_cond.notify_all()
             except Exception:
                 time.sleep(0.05)
                 continue
@@ -1370,7 +1525,7 @@ class ScannerSession:
 
 def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out") -> None:
     """Start the MetroX Web UI server."""
-    session = ScannerSession(out_dir=out_dir)
+    session = ScannerSession(out_dir=out_dir, turntable_config_path=Path.home() / ".turntable.json")
     session.start()
 
     class Handler(BaseHTTPRequestHandler):
@@ -1415,6 +1570,8 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     "fusing": session.fusing,
                     "camera_state": session.camera_state,
                     "fps": round(session.fps, 1),
+                    "scan_fps": round(session.scan_fps, 1),
+                    "laser_banks": dict(getattr(fuser, "laser_bank_counts", {})) if fuser else {},
                     "captured_frames": session.captured_frames,
                     "accepted_frames": session.accepted_frames,
                     "kept_pct": kept_pct,
@@ -1503,11 +1660,17 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.end_headers()
                 try:
+                    last_seq = -1
                     while True:
-                        jpg = session.latest_jpeg
+                        with session._jpeg_cond:
+                            if session._jpeg_seq == last_seq:
+                                session._jpeg_cond.wait(timeout=0.15)
+                            jpg = session.latest_jpeg
+                            last_seq = session._jpeg_seq
                         if jpg:
                             self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
-                        time.sleep(0.05)
+                        else:
+                            time.sleep(0.05)
                 except Exception:
                     pass
             else:
