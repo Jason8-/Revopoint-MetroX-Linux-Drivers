@@ -158,12 +158,17 @@ def _detect_markers_and_mask(img: np.ndarray) -> tuple[list[tuple[float, float, 
     k_dil = max(3, int(round(7 * s)) | 1)
     mask = cv2.dilate(mask, np.ones((k_dil, k_dil), np.uint8), iterations=1)
 
-    # Strict bright markers with intensity-weighted centroids for sub-pixel 3D tracking
-    binary = (img >= 35).astype(np.uint8)
-    n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    # Strict bright markers with intensity-weighted centroids for sub-pixel 3D tracking.
+    # Morphological opening strips 1-4px laser lines that intersect markers in IR Right/Left.
+    bin_thr = 25 if s >= 1.5 else 35
+    peak_thr = 45 if s >= 1.5 else 65
+    binary = (img >= bin_thr).astype(np.uint8)
+    k_open = 5 if s >= 1.5 else 3
+    opened = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((k_open, k_open), np.uint8))
+    n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
     markers: list[tuple[float, float, float]] = []
     min_dim = max(4, int(4 * s))
-    max_dim = max(12, int(40 * s))
+    max_dim = max(12, int(60 * s))
     min_area = max(14, int(14 * s * s))
     for idx in range(1, n_lab):
         x0 = int(stats[idx, cv2.CC_STAT_LEFT])
@@ -174,10 +179,10 @@ def _detect_markers_and_mask(img: np.ndarray) -> tuple[list[tuple[float, float, 
         if min_dim <= bw <= max_dim and min_dim <= bh <= max_dim and area >= min_area:
             aspect = bw / float(max(bh, 1))
             fill = area / float(bw * bh)
-            if 0.30 <= aspect <= 3.0 and fill >= 0.45:
+            if 0.25 <= aspect <= 4.0 and fill >= 0.42:
                 sub_comp = labels[y0 : y0 + bh, x0 : x0 + bw] == idx
                 sub_img = img[y0 : y0 + bh, x0 : x0 + bw]
-                if int(sub_img[sub_comp].max()) >= 65:
+                if int(sub_img[sub_comp].max()) >= peak_thr:
                     ys, xs = np.nonzero(sub_comp)
                     wt = sub_img[ys, xs].astype(np.float64)
                     wsum = float(wt.sum())
@@ -205,7 +210,7 @@ def _match_markers_raw(
             dx = xl - xr
             dy = yl - yr
             ratio = max(al, ar) / max(min(al, ar), 1.0)
-            if abs(dx) <= 2.0 * s and d_lo <= dy <= d_hi and ratio <= 2.2:
+            if abs(dx) <= 4.5 * s and d_lo <= dy <= d_hi and ratio <= 4.5:
                 pairs.append((i, j, xl, yl, dy, dx, ratio))
 
     if len(pairs) < 3:
@@ -218,7 +223,7 @@ def _match_markers_raw(
         y_vec = np.array([p[4] for p in pairs], dtype=np.float64)
         rng = np.random.default_rng(42)
         n_p = len(pairs)
-        thresh_px = 2.5 * s
+        thresh_px = 18.0 * s
         for _ in range(min(300, n_p * n_p)):
             idx = rng.choice(n_p, 3, replace=False)
             if len({pairs[k][0] for k in idx}) < 3 or len({pairs[k][1] for k in idx}) < 3:
@@ -781,41 +786,51 @@ class IncrementalFuser:
         markers_3d = _match_markers_raw(ml, mr, self.calib, w, h, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm)
 
         # Rigid pose via 3D marker tracking (never silently reuse stale pose when markers fail)
-        if len(markers_3d) >= 4:
-            if len(self.global_markers) == 0:
-                self.global_markers = markers_3d.copy()
-                t_use = np.eye(4, dtype=np.float64)
-                fitness, rmse, n_inliers = 1.0, 0.0, len(markers_3d)
-                plane_c = markers_3d.mean(axis=0)
-                _, _, vh = np.linalg.svd(markers_3d - plane_c)
-                plane_n = vh[-1]
-                if float(np.dot(plane_n, -plane_c)) < 0.0:
-                    plane_n = -plane_n
-                self._plane_c = plane_c
-                self._plane_n = plane_n
-                self._workspace_radius = min(
-                    75.0,
-                    max(60.0, float(np.percentile(np.linalg.norm(markers_3d - plane_c, axis=1), 70))),
-                )
-            else:
-                aligned = _align_by_markers_ransac(
-                    markers_3d, self.global_markers, init_transform=self.prev_transform, inlier_thresh_mm=2.5
-                )
-                if aligned is None:
-                    return idx, 0, 0.0, 0.0, False
-                t_use, n_inliers, rmse = aligned
-                delta = np.linalg.inv(self.prev_transform) @ t_use
-                cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
-                step_deg = float(np.degrees(np.arccos(cos_ang)))
-                strong_reloc = n_inliers >= max(6, int(0.5 * len(markers_3d))) and rmse <= 1.2
-                if rmse > 2.0 or (step_deg > 15.0 and not strong_reloc):
-                    return idx, 0, 0.0, float(rmse), False
-                fitness = n_inliers / float(len(markers_3d))
-                if n_inliers >= max(5, int(0.5 * len(markers_3d))) and rmse <= 1.2:
-                    near_mask = markers_3d[:, 2] <= 370.0
-                    if near_mask.any():
-                        t_markers = (t_use[:3, :3] @ markers_3d[near_mask].T).T + t_use[:3, 3]
-                        self._merge_markers(t_markers)
+        if len(markers_3d) >= 4 and (
+            len(self.global_markers) == 0
+            or (self.accepted_count <= 1 and len(self.global_markers) < 8 and len(markers_3d) >= len(self.global_markers) + 2)
+        ):
+            self._laser_frames.clear()
+            self.accepted_count = 0
+            self.prev_transform = np.eye(4, dtype=np.float64)
+            self.global_markers = markers_3d.copy()
+            t_use = np.eye(4, dtype=np.float64)
+            fitness, rmse, n_inliers = 1.0, 0.0, len(markers_3d)
+            plane_c = markers_3d.mean(axis=0)
+            _, _, vh = np.linalg.svd(markers_3d - plane_c)
+            plane_n = vh[-1]
+            if float(np.dot(plane_n, -plane_c)) < 0.0:
+                plane_n = -plane_n
+            self._plane_c = plane_c
+            self._plane_n = plane_n
+            self._workspace_radius = min(
+                75.0,
+                max(60.0, float(np.percentile(np.linalg.norm(markers_3d - plane_c, axis=1), 70))),
+            )
+        elif len(markers_3d) >= 3 and len(self.global_markers) >= 4:
+            aligned = _align_by_markers_ransac(
+                markers_3d, self.global_markers, init_transform=self.prev_transform, inlier_thresh_mm=2.5
+            )
+            if aligned is None:
+                return idx, 0, 0.0, 0.0, False
+            t_use, n_inliers, rmse = aligned
+            delta = np.linalg.inv(self.prev_transform) @ t_use
+            cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
+            step_deg = float(np.degrees(np.arccos(cos_ang)))
+            if n_inliers < 3 or (n_inliers == 3 and (rmse > 1.5 or step_deg > 20.0)):
+                return idx, 0, 0.0, float(rmse), False
+            strong_reloc = n_inliers >= max(5, int(0.5 * len(markers_3d))) and rmse <= 1.2
+            if rmse > 2.0 or (step_deg > 25.0 and not strong_reloc):
+                return idx, 0, 0.0, float(rmse), False
+            fitness = n_inliers / float(len(markers_3d))
+            min_merge_inl = 4 if len(self.global_markers) < 16 else max(5, int(0.5 * len(markers_3d)))
+            if (n_inliers >= min_merge_inl and rmse <= 1.4) or (
+                n_inliers >= 3 and len(self.global_markers) < 16 and rmse <= 1.5
+            ):
+                near_mask = markers_3d[:, 2] <= 370.0
+                if near_mask.any():
+                    t_markers = (t_use[:3, :3] @ markers_3d[near_mask].T).T + t_use[:3, 3]
+                    self._merge_markers(t_markers)
         elif len(self.global_markers) >= 4:
             return idx, 0, 0.0, 0.0, False
         else:
@@ -1165,6 +1180,8 @@ class IncrementalFuser:
                 if len(pcd.points) >= 10:
                     # 2-pass quadratic MLS projection collapses cross-laser Z noise while preserving curvature
                     if len(pcd.points) >= 100:
+                        mls_r = 1.1 if self.voxel_size <= 0.2 else 1.8
+                        mls_sig2 = 2.0 * (0.5 * mls_r) ** 2
                         mls_pts = np.asarray(pcd.points, dtype=np.float64).copy()
                         for _ in range(2):
                             tmp_pcd = o3d.geometry.PointCloud()
@@ -1173,13 +1190,13 @@ class IncrementalFuser:
                             new_pts = mls_pts.copy()
                             keep_mls = np.ones(len(mls_pts), dtype=bool)
                             for pi in range(len(mls_pts)):
-                                _, n_idx, n_d2 = mls_tree.search_radius_vector_3d(mls_pts[pi], 2.0)
+                                _, n_idx, n_d2 = mls_tree.search_radius_vector_3d(mls_pts[pi], mls_r)
                                 if len(n_idx) < 10:
                                     _, n_idx, n_d2 = mls_tree.search_knn_vector_3d(mls_pts[pi], min(14, len(mls_pts)))
                                 if len(n_idx) < 6:
                                     continue
                                 nb = mls_pts[n_idx]
-                                w = np.exp(-np.asarray(n_d2, dtype=np.float64) / (2.0 * 1.0 * 1.0))
+                                w = np.exp(-np.asarray(n_d2, dtype=np.float64) / mls_sig2)
                                 w_sum = float(w.sum())
                                 if w_sum <= 1e-12:
                                     continue

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import signal
+import sys
 import threading
 import time
 from datetime import datetime
@@ -305,15 +307,22 @@ class ScannerSession:
 
     def stop(self) -> None:
         self._stop_flag = True
+        was_2mp = self._use_2mp()
         if self._cap is not None:
             self._cap.release()
+            self._cap = None
         if self._dev is not None:
             try:
+                if was_2mp:
+                    self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_1"))
+                    self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_2"))
                 self._dev.shell("echo s 0xb05 0 > /dev/rk_preisp")
                 self._dev.shell("echo s 0xb01 0 > /dev/rk_preisp")
             except Exception:
                 pass
             self._dev.close()
+        if was_2mp:
+            self._reset_uvc_format_yuy2()
 
     def _apply_hardware(self, mode: str, exposure: int, gain: int, high_res: Optional[bool] = None) -> None:
         self.mode = mode
@@ -355,16 +364,18 @@ class ScannerSession:
             sat_ratio = float((ir_left >= 250).mean())
             non_sat = ir_left[ir_left < 240]
             level = float(np.percentile(non_sat, 99.8)) if len(non_sat) > 500 else 0.0
+            min_gain, max_gain = (7, 8) if self._use_2mp() else (6, 7)
+            min_exp, max_exp = (1800, 2400) if self._use_2mp() else (1400, 1800)
             if sat_ratio > 0.035 or level > 235.0:
-                if new_gain > 6:
-                    new_gain = max(6, new_gain - 1)
+                if new_gain > min_gain:
+                    new_gain = max(min_gain, new_gain - 1)
                 else:
-                    new_exp = max(1400, int(new_exp * 0.85))
+                    new_exp = max(min_exp, int(new_exp * 0.85))
             elif level < 130.0 and sat_ratio < 0.02:
-                if new_exp < 1800:
-                    new_exp = min(1800, max(new_exp + 100, int(new_exp * 1.15)))
-                elif new_gain < 7:
-                    new_gain = min(7, new_gain + 1)
+                if new_exp < max_exp:
+                    new_exp = min(max_exp, max(new_exp + 100, int(new_exp * 1.15)))
+                elif new_gain < max_gain:
+                    new_gain = min(max_gain, new_gain + 1)
         else:
             # Exclude dark turntable (<=40) and saturated retroreflective markers (>=245)
             sat_ratio = float((ir_left >= 245).mean())
@@ -452,7 +463,7 @@ class ScannerSession:
         with self.lock:
             self._latest_scan_frame = None
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            voxel = (0.18 if self._use_2mp() else 0.28) if self.mode == "laser" else (0.25 if self._use_2mp() else 0.5)
+            voxel = (0.12 if self._use_2mp() else 0.25) if self.mode == "laser" else (0.25 if self._use_2mp() else 0.5)
             rcal = self._rgb_calib if self.rgb_color else None
             self._fuser = IncrementalFuser(
                 self._calib, voxel_size=voxel, remove_plane=True, mode=self.mode, rgb_calib=rcal
@@ -496,8 +507,9 @@ class ScannerSession:
                 if len(pcd.points) >= 500:
                     if fuser.mode == "laser":
                         p_depth = 9 if self._use_2mp() else 8
+                        s_iters = 6 if self._use_2mp() else 10
                         mesh = build_poisson_mesh(
-                            pcd, depth=p_depth, density_quantile=0.005, max_dist_mm=4.0, smooth_iters=12
+                            pcd, depth=p_depth, density_quantile=0.005, max_dist_mm=4.0, smooth_iters=s_iters
                         )
                     else:
                         mesh = build_poisson_mesh(pcd, depth=9)
@@ -735,6 +747,7 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
             self.wfile.write(b'{"ok":true}')
 
     httpd = ThreadingHTTPServer((host, port), Handler)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"MetroX Web UI listening on http://{host}:{port}")
     try:
         httpd.serve_forever()
