@@ -36,6 +36,11 @@ HTML_PAGE = """<!DOCTYPE html>
   .check-row { display: flex; align-items: center; margin-top: 10px; font-size: 13px; color: #e6edf3; cursor: pointer; }
   .row { display: flex; gap: 8px; margin-top: 12px; }
   button { cursor: pointer; font-weight: 600; }
+  button:disabled, select:disabled { opacity: 0.45; cursor: not-allowed; }
+  .state-banner { margin-top: 10px; padding: 8px 10px; border-radius: 6px; font-size: 13px; font-weight: 600; text-align: center; border: 1px solid #30363d; background: #0d1117; color: #8b949e; }
+  .state-scanning { background: rgba(35, 134, 54, 0.22); border-color: #2ea043; color: #3fb950; }
+  .state-fusing { background: rgba(210, 153, 34, 0.22); border-color: #d29922; color: #e3b341; }
+  .state-tuning { background: rgba(31, 111, 235, 0.22); border-color: #388bfd; color: #79c0ff; }
   .btn-start { background: #238636; border-color: #2ea043; }
   .btn-stop { background: #da3633; border-color: #f85149; }
   .btn-sec { background: #1f6feb; border-color: #388bfd; }
@@ -67,12 +72,13 @@ HTML_PAGE = """<!DOCTYPE html>
       <input id="gain" type="range" min="1" max="15" step="1" value="5" disabled
              oninput="gainVal.textContent=this.value">
       <div class="row">
-        <button class="btn-sec" onclick="applyConfig()">Apply Settings</button>
+        <button id="btnApply" class="btn-sec" onclick="applyConfig()">Apply Settings</button>
       </div>
       <div class="row">
-        <button class="btn-start" onclick="startScan()">Start Scan</button>
-        <button class="btn-stop" onclick="stopScan()">Stop &amp; Fuse</button>
+        <button id="btnStart" class="btn-start" onclick="startScan()">Start Scan</button>
+        <button id="btnStop" class="btn-stop" onclick="stopScan()" disabled>Stop &amp; Fuse</button>
       </div>
+      <div id="stateBanner" class="state-banner">Status: Waiting (Idle)</div>
       <label>Scan History</label>
       <div class="history" id="history">Loading...</div>
       <div class="status" id="status">Initializing...</div>
@@ -94,21 +100,26 @@ const elExpVal = document.getElementById('expVal');
 const elGainVal = document.getElementById('gainVal');
 const elHistory = document.getElementById('history');
 const elStatus = document.getElementById('status');
+const elBtnApply = document.getElementById('btnApply');
+const elBtnStart = document.getElementById('btnStart');
+const elBtnStop = document.getElementById('btnStop');
+const elStateBanner = document.getElementById('stateBanner');
 
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {}) });
-  return r.json();
+  return { ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) };
 }
-function syncSliderLock() {
-  elExp.disabled = !elManual.checked;
-  elGain.disabled = !elManual.checked;
+function syncSliderLock(busy) {
+  elExp.disabled = !elManual.checked || !!busy;
+  elGain.disabled = !elManual.checked || !!busy;
 }
 function applyConfig() {
-  syncSliderLock();
+  syncSliderLock(false);
   post('/api/config', { mode: elMode.value, high_res: elHighRes.checked, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
 }
-function startScan() {
-  post('/api/scan/start', { mode: elMode.value, high_res: elHighRes.checked, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
+async function startScan() {
+  elBtnStart.disabled = true;
+  await post('/api/scan/start', { mode: elMode.value, high_res: elHighRes.checked, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
 }
 function stopScan() {
   post('/api/scan/stop', {});
@@ -224,10 +235,24 @@ draw3D();
 setInterval(async () => {
   try {
     const s = await (await fetch('/api/status')).json();
+    const st = s.state || (s.fusing ? 'fusing' : (s.scanning ? 'scanning' : 'idle'));
+    const busy = st !== 'idle';
+    if (document.activeElement !== elMode || busy) elMode.value = s.mode;
+    elMode.disabled = busy;
+    elHighRes.disabled = busy;
+    elRgbColor.disabled = busy;
+    elManual.disabled = busy;
+    elBtnApply.disabled = busy;
+    elBtnStart.disabled = busy;
+    elBtnStop.disabled = !s.scanning;
     elManual.checked = !!s.manual;
     elHighRes.checked = !!s.high_res;
     elRgbColor.checked = !!s.rgb_color;
-    syncSliderLock();
+    syncSliderLock(busy);
+    elStateBanner.className = 'state-banner' + (st === 'scanning' ? ' state-scanning' : (st === 'fusing' ? ' state-fusing' : (st === 'tuning' ? ' state-tuning' : '')));
+    elStateBanner.textContent = st === 'scanning'
+      ? `Status: Scanning (${s.accepted_frames}/${s.captured_frames} frames, ${s.last_points} pts)`
+      : (st === 'fusing' ? 'Status: Fusing & Saving Mesh...' : (st === 'tuning' ? 'Status: Auto-tuning Laser...' : 'Status: Waiting (Idle)'));
     if (!s.manual) {
       elExp.value = s.exposure_us;
       elExpVal.textContent = s.exposure_us;
@@ -565,18 +590,22 @@ class ScannerSession:
         manual: Optional[bool] = None,
         high_res: Optional[bool] = None,
         rgb_color: Optional[bool] = None,
-    ) -> None:
-        if self.scanning or self.fusing:
-            return
-        self.apply_config(mode, exposure, gain, manual=manual, high_res=high_res, rgb_color=rgb_color)
-        if self._calib is None:
-            self.last_message = "Calibration not loaded."
-            return
-        if self.mode == "laser" and not self.manual and self._dev is not None:
-            self._laser_warmup = True
-            self.last_message = "Auto-tuning laser exposure..."
-            self._dev.shell(preisp_cmd(0xB01, 1))
-            time.sleep(1.5)
+    ) -> bool:
+        with self.lock:
+            if self.scanning or self.fusing or self._laser_warmup:
+                return False
+            self._laser_warmup = (mode == "laser" and not bool(manual if manual is not None else self.manual))
+        try:
+            self.apply_config(mode, exposure, gain, manual=manual, high_res=high_res, rgb_color=rgb_color)
+            if self._calib is None:
+                self.last_message = "Calibration not loaded."
+                return False
+            if self.mode == "laser" and not self.manual and self._dev is not None:
+                self._laser_warmup = True
+                self.last_message = "Auto-tuning laser exposure..."
+                self._dev.shell(preisp_cmd(0xB01, 1))
+                time.sleep(1.5)
+        finally:
             self._laser_warmup = False
         with self.lock:
             self._latest_scan_frame = None
@@ -597,6 +626,7 @@ class ScannerSession:
             self.last_message = f"Scanning ({self.mode}, {self._current_scan_id})..."
         self._scan_thread = threading.Thread(target=self._scan_worker, daemon=True)
         self._scan_thread.start()
+        return True
 
     def stop_scan_and_fuse(self) -> None:
         with self.lock:
@@ -769,7 +799,12 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/api/status":
+                state = (
+                    "fusing" if session.fusing
+                    else ("scanning" if session.scanning else ("tuning" if session._laser_warmup else "idle"))
+                )
                 data = json.dumps({
+                    "state": state,
                     "mode": session.mode,
                     "high_res": session.high_res,
                     "rgb_color": session.rgb_color,
@@ -852,6 +887,12 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8") or "{}")
             if self.path == "/api/config":
+                if session.scanning or session.fusing:
+                    self.send_response(409)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":false,"error":"Cannot change settings while scan/fuse is active."}')
+                    return
                 session.apply_config(
                     payload.get("mode", session.mode),
                     int(payload.get("exposure", session.exposure)),
@@ -861,7 +902,7 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     rgb_color=payload.get("rgb_color"),
                 )
             elif self.path == "/api/scan/start":
-                session.start_scan(
+                started = session.start_scan(
                     payload.get("mode", session.mode),
                     int(payload.get("exposure", session.exposure)),
                     int(payload.get("gain", session.gain)),
@@ -869,6 +910,12 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     high_res=payload.get("high_res"),
                     rgb_color=payload.get("rgb_color"),
                 )
+                if not started:
+                    self.send_response(409)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":false,"error":"Scan or fuse already in progress."}')
+                    return
             elif self.path == "/api/scan/stop":
                 session.stop_scan_and_fuse()
             elif self.path == "/api/scans/delete":

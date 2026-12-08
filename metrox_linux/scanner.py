@@ -897,6 +897,7 @@ class IncrementalFuser:
         self.keyframes: list[tuple[object, np.ndarray]] = []
         self.frame_count = 0
         self.accepted_count = 0
+        self._ff_missed_streak = 0
         self._plane_c: Optional[np.ndarray] = None
         self._plane_n: Optional[np.ndarray] = None
         self._workspace_radius: float = 125.0
@@ -1157,10 +1158,11 @@ class IncrementalFuser:
                 marker_locked = True
 
         if not marker_locked:
+            coarse_dist = 20.0 if self._ff_missed_streak >= 2 else 8.0
             reg_coarse = o3d.pipelines.registration.registration_icp(
                 pcd_ds,
                 target_ds,
-                max_correspondence_distance=8.0,
+                max_correspondence_distance=coarse_dist,
                 init=init_t,
                 estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
                 criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=40),
@@ -1176,7 +1178,7 @@ class IncrementalFuser:
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
         )
 
-        # Reject drifted/jumped ICP poses using object centroid shift (not camera-origin lever arm)
+        # Reject drifted/jumped ICP poses using object centroid shift; allow larger recovery steps when marker-locked or after missed frames
         delta = np.linalg.inv(self.prev_transform) @ reg_fine.transformation
         obj_center = np.asarray(pcd_ds.get_center(), dtype=np.float64)
         p_prev = self.prev_transform[:3, :3] @ obj_center + self.prev_transform[:3, 3]
@@ -1184,13 +1186,16 @@ class IncrementalFuser:
         step_trans = float(np.linalg.norm(p_new - p_prev))
         cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
         step_deg = float(np.degrees(np.arccos(cos_ang)))
+        max_step_trans = 40.0 if marker_locked else min(40.0, 12.0 + 3.0 * self._ff_missed_streak)
+        max_step_deg = 45.0 if marker_locked else min(45.0, 12.0 + 4.0 * self._ff_missed_streak)
         accepted = (
             reg_fine.fitness >= self.min_fitness
             and reg_fine.inlier_rmse <= 1.2
-            and step_trans <= 12.0
-            and step_deg <= 12.0
+            and step_trans <= max_step_trans
+            and step_deg <= max_step_deg
         )
         if accepted:
+            self._ff_missed_streak = 0
             self.prev_transform = reg_fine.transformation
             if len(markers_3d) >= 4:
                 t_m = (self.prev_transform[:3, :3] @ markers_3d.T).T + self.prev_transform[:3, 3]
@@ -1206,6 +1211,8 @@ class IncrementalFuser:
                 self.global_pcd += pcd_ds
                 self.global_pcd = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
             self.accepted_count += 1
+        else:
+            self._ff_missed_streak += 1
 
         return idx, len(pcd_ds.points), float(reg_fine.fitness), float(reg_fine.inlier_rmse), accepted
 
