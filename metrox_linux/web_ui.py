@@ -187,6 +187,7 @@ class ScannerSession:
         self.latest_jpeg: Optional[bytes] = None
         self.latest_rgb_bgr: Optional[np.ndarray] = None
         self._pause_rgb = False
+        self._laser_warmup = False
         self._stop_flag = False
         self._pending_config: Optional[tuple] = None
         self._config_event = threading.Event()
@@ -333,7 +334,8 @@ class ScannerSession:
         w, h = (1600, 1200) if self._use_2mp() else (800, 600)
         if self._dev is not None:
             if mode == "laser":
-                self._dev.configure_laser(width=w, height=h, exposure_us=exposure, gain=gain, laser_on=self.scanning)
+                laser_active = self.scanning or self.manual or self._laser_warmup
+                self._dev.configure_laser(width=w, height=h, exposure_us=exposure, gain=gain, laser_on=laser_active)
             else:
                 self._dev.configure_full_field(width=w, height=h, exposure_us=exposure, gain=gain, projector=True)
             self.last_message = f"Configured {mode} {w}x{h} (exp={exposure}us, gain={gain})"
@@ -357,7 +359,7 @@ class ScannerSession:
         now = time.monotonic()
         if self.manual or self._dev is None or (now - self._last_auto_ts) < 0.6:
             return
-        if self.mode == "laser" and not self.scanning:
+        if self.mode == "laser" and not (self.scanning or self._laser_warmup):
             return
         self._last_auto_ts = now
 
@@ -462,6 +464,12 @@ class ScannerSession:
         if self._calib is None:
             self.last_message = "Calibration not loaded."
             return
+        if self.mode == "laser" and not self.manual and self._dev is not None:
+            self._laser_warmup = True
+            self.last_message = "Auto-tuning laser exposure..."
+            self._dev.shell(preisp_cmd(0xB01, 1))
+            time.sleep(1.5)
+            self._laser_warmup = False
         with self.lock:
             self._latest_scan_frame = None
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -486,7 +494,7 @@ class ScannerSession:
             if not self.scanning:
                 return
             self.scanning = False
-            if self.mode == "laser" and self._dev is not None:
+            if self.mode == "laser" and not self.manual and self._dev is not None:
                 self._dev.shell(preisp_cmd(0xB01, 0))
             fuser = self._fuser
             scan_thread = self._scan_thread
@@ -546,6 +554,8 @@ class ScannerSession:
                 new_hr = bool(pending[4]) if pending[4] is not None else self.high_res
                 if pending[0] == prev_mode and (new_hr == prev_hr or pending[0] != "laser") and self._cap is not None and self._dev is not None:
                     try:
+                        if self.mode == "laser":
+                            self._dev.shell(preisp_cmd(0xB01, 1 if (self.scanning or self.manual or self._laser_warmup) else 0))
                         if self.manual:
                             self.exposure = pending[1]
                             self.gain = pending[2]
