@@ -657,6 +657,14 @@ class ScannerSession:
                 cloud_p = self.out_dir / f"{scan_id}_cloud.ply"
                 o3d.io.write_point_cloud(str(cloud_p), pcd)
                 self.last_points = len(pcd.points)
+                pts_fin = np.asarray(pcd.points)
+                step_fin = max(1, len(pts_fin) // 12000)
+                sub_fin = np.round(pts_fin[::step_fin] - pts_fin[::step_fin].mean(axis=0), 1)
+                cols_fin: list[str] = []
+                if pcd.has_colors():
+                    c_fin = (np.asarray(pcd.colors)[::step_fin] * 255.0).clip(0, 255).astype(np.uint8)
+                    cols_fin = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in c_fin.tolist()]
+                self._live_preview = (sub_fin.tolist(), cols_fin)
                 if len(pcd.points) >= 500:
                     if fuser.mode == "laser":
                         p_depth = 9 if self._use_2mp() else 8

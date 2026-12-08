@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Iterable, Optional
 
 import numpy as np
@@ -658,6 +659,31 @@ def remove_turntable_plane(pcd, distance_threshold: float = 2.5, min_plane_ratio
     return pcd
 
 
+def _rodrigues_axis_angle(r_mat: np.ndarray) -> tuple[np.ndarray, float]:
+    """Extract unit rotation axis and angle (rad >= 0) from a 3x3 SO(3) matrix."""
+    cos_a = float(np.clip((np.trace(r_mat) - 1.0) * 0.5, -1.0, 1.0))
+    ang = float(np.arccos(cos_a))
+    skew = np.array(
+        [r_mat[2, 1] - r_mat[1, 2], r_mat[0, 2] - r_mat[2, 0], r_mat[1, 0] - r_mat[0, 1]],
+        dtype=np.float64,
+    )
+    norm = float(np.linalg.norm(skew))
+    if norm < 1e-8 or ang < 1e-6:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float64), 0.0
+    return skew / norm, ang
+
+
+def _axis_angle_to_mat(axis: np.ndarray, angle: float) -> np.ndarray:
+    """Build a 3x3 SO(3) matrix from a unit axis and angle (rad)."""
+    ax = np.asarray(axis, dtype=np.float64)
+    ax = ax / max(float(np.linalg.norm(ax)), 1e-12)
+    c = float(np.cos(angle))
+    s = float(np.sin(angle))
+    x, y, z = float(ax[0]), float(ax[1]), float(ax[2])
+    k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64)
+    return c * np.eye(3, dtype=np.float64) + s * k + (1.0 - c) * np.outer(ax, ax)
+
+
 def _kabsch_rigid_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     """Compute 4x4 rigid SE(3) transform T mapping src -> dst (Nx3 arrays)."""
     src_c = src.mean(axis=0)
@@ -898,6 +924,10 @@ class IncrementalFuser:
         self.frame_count = 0
         self.accepted_count = 0
         self._ff_missed_streak = 0
+        self._ff_axis: Optional[np.ndarray] = None
+        self._ff_omega: float = 0.0
+        self._ff_last_ts: float = 0.0
+        self._ff_pivot: Optional[np.ndarray] = None
         self._plane_c: Optional[np.ndarray] = None
         self._plane_n: Optional[np.ndarray] = None
         self._workspace_radius: float = 125.0
@@ -1140,9 +1170,12 @@ class IncrementalFuser:
             self.last_kf_transform = np.eye(4, dtype=np.float64)
             self.global_pcd += pcd_ds
             self._merge_markers(markers_3d)
+            self._ff_last_ts = time.monotonic()
+            self._ff_pivot = np.asarray(pcd_ds.get_center(), dtype=np.float64)
             self.accepted_count += 1
             return idx, len(pcd_ds.points), 1.0, 0.0, True
 
+        now = time.monotonic()
         pcd_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
         target_ds = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size)
         target_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=self.voxel_size * 3.0, max_nn=30))
@@ -1156,6 +1189,15 @@ class IncrementalFuser:
             if aligned is not None and aligned[1] >= 4 and aligned[2] <= 2.5:
                 init_t = aligned[0]
                 marker_locked = True
+
+        if not marker_locked and self._ff_axis is not None and self._ff_omega > 0.01 and self._ff_pivot is not None:
+            dt_pred = min(3.0, max(0.0, now - self._ff_last_ts))
+            if dt_pred > 0.02:
+                r_pred = _axis_angle_to_mat(self._ff_axis, self._ff_omega * dt_pred)
+                t_pred = np.eye(4, dtype=np.float64)
+                t_pred[:3, :3] = r_pred
+                t_pred[:3, 3] = self._ff_pivot - r_pred @ self._ff_pivot
+                init_t = t_pred @ self.prev_transform
 
         if not marker_locked:
             coarse_dist = 12.0 if self._ff_missed_streak >= 2 else 6.0
@@ -1178,7 +1220,7 @@ class IncrementalFuser:
             criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
         )
 
-        # Reject drifted/jumped ICP poses using object centroid shift; allow larger recovery steps when marker-locked or after missed frames
+        # Reject drifted/jumped/flipped ICP poses using centroid shift, turntable axis tilt, and spin direction
         delta = np.linalg.inv(self.prev_transform) @ reg_fine.transformation
         obj_center = np.asarray(pcd_ds.get_center(), dtype=np.float64)
         p_prev = self.prev_transform[:3, :3] @ obj_center + self.prev_transform[:3, 3]
@@ -1190,14 +1232,39 @@ class IncrementalFuser:
         max_step_deg = 45.0 if marker_locked else min(35.0, 12.0 + 4.0 * self._ff_missed_streak)
         min_fit_req = max(0.45, self.min_fitness) if (not marker_locked and self._ff_missed_streak >= 2) else self.min_fitness
         max_rmse_req = 1.0 if (not marker_locked and self._ff_missed_streak >= 2) else 1.2
+        axis_ok = True
+        d_ang_signed = 0.0
+        if self._ff_axis is not None:
+            tilt_cos = float(np.dot(reg_fine.transformation[:3, :3] @ self._ff_axis, self._ff_axis))
+            d_r_w = reg_fine.transformation[:3, :3] @ self.prev_transform[:3, :3].T
+            v_skew = 0.5 * np.array(
+                [d_r_w[2, 1] - d_r_w[1, 2], d_r_w[0, 2] - d_r_w[2, 0], d_r_w[1, 0] - d_r_w[0, 1]],
+                dtype=np.float64,
+            )
+            d_ang_signed = float(np.arctan2(float(np.dot(v_skew, self._ff_axis)), 0.5 * (np.trace(d_r_w) - 1.0)))
+            if tilt_cos < 0.90 or (self._ff_omega > 0.02 and d_ang_signed < -0.14):
+                axis_ok = False
         accepted = (
-            reg_fine.fitness >= min_fit_req
+            axis_ok
+            and reg_fine.fitness >= min_fit_req
             and reg_fine.inlier_rmse <= max_rmse_req
             and step_trans <= max_step_trans
             and step_deg <= max_step_deg
         )
         if accepted:
             self._ff_missed_streak = 0
+            if self._ff_axis is None:
+                ax_g, ang_g = _rodrigues_axis_angle(reg_fine.transformation[:3, :3])
+                if ang_g >= 0.21:
+                    self._ff_axis = ax_g
+                    dt_init = max(0.1, now - self._ff_last_ts)
+                    self._ff_omega = ang_g / dt_init
+            else:
+                dt_acc = now - self._ff_last_ts
+                if 0.02 < dt_acc < 2.0 and 0.005 < d_ang_signed < 0.8:
+                    inst_w = d_ang_signed / dt_acc
+                    self._ff_omega = inst_w if self._ff_omega <= 0.0 else (0.7 * self._ff_omega + 0.3 * inst_w)
+            self._ff_last_ts = now
             self.prev_transform = reg_fine.transformation
             if len(markers_3d) >= 4:
                 t_m = (self.prev_transform[:3, :3] @ markers_3d.T).T + self.prev_transform[:3, 3]
