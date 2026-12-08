@@ -333,7 +333,7 @@ class ScannerSession:
         w, h = (1600, 1200) if self._use_2mp() else (800, 600)
         if self._dev is not None:
             if mode == "laser":
-                self._dev.configure_laser(width=w, height=h, exposure_us=exposure, gain=gain, laser_on=True)
+                self._dev.configure_laser(width=w, height=h, exposure_us=exposure, gain=gain, laser_on=self.scanning)
             else:
                 self._dev.configure_full_field(width=w, height=h, exposure_us=exposure, gain=gain, projector=True)
             self.last_message = f"Configured {mode} {w}x{h} (exp={exposure}us, gain={gain})"
@@ -356,6 +356,8 @@ class ScannerSession:
         """Closed-loop auto exposure (0x911) and gain (0x706) when manual mode is disabled."""
         now = time.monotonic()
         if self.manual or self._dev is None or (now - self._last_auto_ts) < 0.6:
+            return
+        if self.mode == "laser" and not self.scanning:
             return
         self._last_auto_ts = now
 
@@ -473,6 +475,8 @@ class ScannerSession:
             self.last_points = 0
             self.last_tris = 0
             self.scanning = True
+            if self.mode == "laser" and self._dev is not None:
+                self._dev.shell(preisp_cmd(0xB01, 1))
             self.last_message = f"Scanning ({self.mode}, {self._current_scan_id})..."
         self._scan_thread = threading.Thread(target=self._scan_worker, daemon=True)
         self._scan_thread.start()
@@ -482,6 +486,8 @@ class ScannerSession:
             if not self.scanning:
                 return
             self.scanning = False
+            if self.mode == "laser" and self._dev is not None:
+                self._dev.shell(preisp_cmd(0xB01, 0))
             fuser = self._fuser
             scan_thread = self._scan_thread
             scan_id = self._current_scan_id or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
