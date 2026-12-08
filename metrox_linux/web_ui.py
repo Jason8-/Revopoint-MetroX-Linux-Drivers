@@ -152,7 +152,7 @@ async function refreshHistory() {
 }
 let wasFusing = false;
 let yaw = 0.4, pitch = 0.3, zoom = 1.0, drag = false, lx = 0, ly = 0;
-let livePts = [], liveCols = [];
+let livePts = [], liveCols = [], liveTotalPts = 0;
 const cv3 = document.getElementById('preview3d');
 const ctx3 = cv3.getContext('2d');
 cv3.addEventListener('mousedown', e => { drag = true; lx = e.clientX; ly = e.clientY; cv3.style.cursor = 'grabbing'; });
@@ -220,13 +220,13 @@ function draw3D() {
     ctx3.fillRect(proj[i][0], proj[i][1], 3, 3);
   }
   ctx3.fillStyle = '#8b949e'; ctx3.font = '12px monospace';
-  ctx3.fillText(`Preview: ${livePts.length} pts`, 12, 22);
+  ctx3.fillText(`Preview: ${livePts.length} / ${liveTotalPts} pts`, 12, 22);
 }
 
 async function refreshPreview3D() {
   try {
     const d = await (await fetch('/api/preview3d')).json();
-    livePts = d.pts || []; liveCols = d.cols || [];
+    livePts = d.pts || []; liveCols = d.cols || []; liveTotalPts = d.total || livePts.length;
     draw3D();
   } catch (e) {}
 }
@@ -567,7 +567,7 @@ class ScannerSession:
             self.last_points = len(self._fuser.global_pcd.points)
             if self.last_points > 0:
                 pts_np = np.asarray(self._fuser.global_pcd.points)
-                step = max(1, len(pts_np) // 3500)
+                step = max(1, len(pts_np) // 12000)
                 sub_p = pts_np[::step]
                 sub_p = np.round(sub_p - sub_p.mean(axis=0), 1)
                 cols_hex: list[str] = []
@@ -825,7 +825,7 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                 self.wfile.write(data)
             elif self.path == "/api/preview3d":
                 pts_l, cols_l = session._live_preview
-                data = json.dumps({"pts": pts_l, "cols": cols_l}).encode("utf-8")
+                data = json.dumps({"pts": pts_l, "cols": cols_l, "total": session.last_points}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()

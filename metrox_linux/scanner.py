@@ -1158,7 +1158,7 @@ class IncrementalFuser:
                 marker_locked = True
 
         if not marker_locked:
-            coarse_dist = 20.0 if self._ff_missed_streak >= 2 else 8.0
+            coarse_dist = 12.0 if self._ff_missed_streak >= 2 else 6.0
             reg_coarse = o3d.pipelines.registration.registration_icp(
                 pcd_ds,
                 target_ds,
@@ -1186,11 +1186,13 @@ class IncrementalFuser:
         step_trans = float(np.linalg.norm(p_new - p_prev))
         cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
         step_deg = float(np.degrees(np.arccos(cos_ang)))
-        max_step_trans = 40.0 if marker_locked else min(40.0, 12.0 + 3.0 * self._ff_missed_streak)
-        max_step_deg = 45.0 if marker_locked else min(45.0, 12.0 + 4.0 * self._ff_missed_streak)
+        max_step_trans = 40.0 if marker_locked else min(35.0, 12.0 + 3.0 * self._ff_missed_streak)
+        max_step_deg = 45.0 if marker_locked else min(35.0, 12.0 + 4.0 * self._ff_missed_streak)
+        min_fit_req = max(0.45, self.min_fitness) if (not marker_locked and self._ff_missed_streak >= 2) else self.min_fitness
+        max_rmse_req = 1.0 if (not marker_locked and self._ff_missed_streak >= 2) else 1.2
         accepted = (
-            reg_fine.fitness >= self.min_fitness
-            and reg_fine.inlier_rmse <= 1.2
+            reg_fine.fitness >= min_fit_req
+            and reg_fine.inlier_rmse <= max_rmse_req
             and step_trans <= max_step_trans
             and step_deg <= max_step_deg
         )
@@ -1518,11 +1520,66 @@ class IncrementalFuser:
         return pcd
 
     def finalize(self):
-        """Strip outliers and marker clusters, then orient normals outward from object center."""
+        """Run 360-deg pose-graph loop closure (full-field) or BA (laser), strip outliers, and orient normals."""
         import open3d as o3d
 
         if self.mode == "laser":
             return self._finalize_laser()
+
+        if len(self.keyframes) >= 6:
+            reg_mod = o3d.pipelines.registration
+            pg = reg_mod.PoseGraph()
+            n_kf = len(self.keyframes)
+            for _, t_i in self.keyframes:
+                pg.nodes.append(reg_mod.PoseGraphNode(t_i.copy()))
+
+            icp_crit = reg_mod.ICPConvergenceCriteria(max_iteration=40)
+            p2pl = reg_mod.TransformationEstimationPointToPlane()
+
+            # Sequential odometry edges
+            for i in range(n_kf - 1):
+                src, t_src = self.keyframes[i]
+                dst, t_dst = self.keyframes[i + 1]
+                init_rel = np.linalg.inv(t_dst) @ t_src
+                reg = reg_mod.registration_icp(src, dst, 3.0, init_rel, p2pl, icp_crit)
+                info = reg_mod.get_information_matrix_from_point_clouds(src, dst, 3.0, reg.transformation)
+                pg.edges.append(reg_mod.PoseGraphEdge(i, i + 1, reg.transformation, info, uncertain=False))
+
+            # Loop-closure edges across overlapping views (including 360-deg wrap-around)
+            for i in range(n_kf):
+                src, t_src = self.keyframes[i]
+                for j in range(i + 4, n_kf):
+                    is_wrap = (i < 8 and j >= n_kf - 10)
+                    if not is_wrap and n_kf > 36 and (j - i) % 2 != 0:
+                        continue
+                    dst, t_dst = self.keyframes[j]
+                    r_rel = t_dst[:3, :3].T @ t_src[:3, :3]
+                    cos_r = float(np.clip((np.trace(r_rel) - 1.0) * 0.5, -1.0, 1.0))
+                    if float(np.degrees(np.arccos(cos_r))) > 40.0:
+                        continue
+                    init_rel = np.linalg.inv(t_dst) @ t_src
+                    reg = reg_mod.registration_icp(src, dst, 4.0, init_rel, p2pl, icp_crit)
+                    if reg.fitness >= 0.45 and reg.inlier_rmse <= 1.2:
+                        info = reg_mod.get_information_matrix_from_point_clouds(src, dst, 4.0, reg.transformation)
+                        pg.edges.append(reg_mod.PoseGraphEdge(i, j, reg.transformation, info, uncertain=True))
+
+            reg_mod.global_optimization(
+                pg,
+                reg_mod.GlobalOptimizationLevenbergMarquardt(),
+                reg_mod.GlobalOptimizationConvergenceCriteria(),
+                reg_mod.GlobalOptimizationOption(
+                    max_correspondence_distance=3.0,
+                    edge_prune_threshold=0.25,
+                    preference_loop_closure=1.0,
+                    reference_node=0,
+                ),
+            )
+            fused = o3d.geometry.PointCloud()
+            for i, (kf_pcd, _) in enumerate(self.keyframes):
+                p_kf = o3d.geometry.PointCloud(kf_pcd)
+                p_kf.transform(pg.nodes[i].pose)
+                fused += p_kf
+            self.global_pcd = fused.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
 
         pcd = self.global_pcd
         if len(pcd.points) > 50:
