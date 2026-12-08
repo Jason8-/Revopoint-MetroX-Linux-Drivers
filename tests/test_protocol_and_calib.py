@@ -15,11 +15,22 @@ from metrox_linux.protocol import (
     CMD_FILE_READ_OK,
     HID_MAGIC,
     HID_PACKET_SIZE,
+    HW_KEY_CODE_LEGACY_MINUS,
+    HW_KEY_CODE_LEGACY_PLAY,
+    HW_KEY_CODE_LEGACY_PLUS,
+    HW_KEY_CODE_MENU,
+    HW_KEY_CODE_MINUS,
+    HW_KEY_CODE_PLAY,
+    HW_KEY_CODE_PLUS,
+    FrameButtonState,
+    HardwareButtonTracker,
     build_file_read_packet,
     build_hid_packet,
     build_imu_packet,
     build_shell_packet,
+    map_button_code,
     parse_file_read_header,
+    parse_frame_button_header,
     preisp_cmd,
 )
 
@@ -123,6 +134,58 @@ class ProtocolTests(unittest.TestCase):
     def test_preisp_cmd(self) -> None:
         self.assertEqual(preisp_cmd(0xB05, 1), "echo s 0xb05 1 > /dev/rk_preisp")
         self.assertEqual(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_1"), "echo s 0x702 800 600 > /dev/rk_preisp_1")
+
+    def test_frame_button_header_and_tracker(self) -> None:
+        ff_hdr = bytes.fromhex("616263644be198f87200000081d5d1ac")
+        ls_hdr = bytes.fromhex("61626364fc94fff97200000081d5d1ac")
+        st_ff = parse_frame_button_header(ff_hdr)
+        st_ls = parse_frame_button_header(ls_hdr)
+        self.assertIsNotNone(st_ff)
+        self.assertIsNotNone(st_ls)
+        self.assertEqual(st_ff.key_code, HW_KEY_CODE_PLAY)
+        self.assertEqual(st_ff.key_level, 0)
+        self.assertEqual(st_ff.key_time_ms, 2899432833)
+        self.assertEqual(st_ls.key_code, HW_KEY_CODE_PLAY)
+        self.assertEqual(st_ls.key_level, 0)
+        self.assertEqual(st_ls.key_time_ms, 2899432833)
+        self.assertNotEqual(st_ff.frame_tag, st_ls.frame_tag)
+
+        self.assertIsNone(parse_frame_button_header(b"abcd\x00\x00\x00"))
+        self.assertIsNone(parse_frame_button_header(b"wxyz" + b"\x00" * 12))
+
+        self.assertEqual(map_button_code(HW_KEY_CODE_PLAY, "D24B37555H6K10L18"), "play")
+        self.assertEqual(map_button_code(HW_KEY_CODE_PLUS, "D24B37555H6K10L18"), "plus")
+        self.assertEqual(map_button_code(HW_KEY_CODE_MINUS, "D24B37555H6K10L18"), "minus")
+        self.assertEqual(map_button_code(HW_KEY_CODE_MENU, "D24B37555H6K10L18"), "menu")
+        self.assertEqual(map_button_code(HW_KEY_CODE_PLAY, "D24B37555H6K11L30"), "menu")
+        self.assertEqual(map_button_code(HW_KEY_CODE_MENU, "D24B37555H6K11L30"), "play")
+        self.assertEqual(map_button_code(HW_KEY_CODE_LEGACY_PLAY, ""), "play")
+        self.assertEqual(map_button_code(HW_KEY_CODE_LEGACY_PLUS, ""), "plus")
+        self.assertEqual(map_button_code(HW_KEY_CODE_LEGACY_MINUS, ""), "minus")
+        self.assertIsNone(map_button_code(0x01, "D24B37555H6K10L18"))
+
+        tracker = HardwareButtonTracker(serial="D24B37555H6K10L18")
+        # First 2 frames seed without firing (including boot sentinel 0x48 or prior release)
+        self.assertIsNone(tracker.update(None))
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_LEGACY_PLAY, 1, 1733650000, 1)))
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_LEGACY_PLAY, 1, 1733650000, 2)))
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_LEGACY_PLAY, 1, 1733650000, 3)))
+
+        # Normal press + hold + release
+        self.assertEqual(tracker.update(FrameButtonState(HW_KEY_CODE_PLUS, 1, 1733650100, 4)), "plus")
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_PLUS, 1, 1733650100, 5)))
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_PLUS, 0, 1733650200, 6)))
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_PLUS, 0, 1733650200, 7)))
+
+        # Fast tap where down+up both occurred between two UVC frames
+        self.assertEqual(tracker.update(FrameButtonState(HW_KEY_CODE_PLAY, 0, 1733650300, 8)), "play")
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_PLAY, 0, 1733650300, 9)))
+
+        # reset() re-seeds for 2 frames before firing again
+        tracker.reset()
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_PLAY, 1, 1733650400, 10)))
+        self.assertIsNone(tracker.update(FrameButtonState(HW_KEY_CODE_PLAY, 1, 1733650400, 11)))
+        self.assertEqual(tracker.update(FrameButtonState(HW_KEY_CODE_MINUS, 1, 1733650500, 12)), "minus")
 
 
 class CalibrationTests(unittest.TestCase):
@@ -952,6 +1015,106 @@ class MarkerAlignmentTests(unittest.TestCase):
         p_bs = xyz_bs[np.argmin(np.abs(xyz_bs[:, 0] - 0.0))]
         p_sl = xyz_sl[np.argmin(np.abs(xyz_sl[:, 0] - 0.0))]
         self.assertAlmostEqual(float(p_bs[2]), float(p_sl[2]), delta=0.05)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2") is not None, "opencv-python (cv2) not installed")
+    def test_scanner_session_hardware_buttons(self) -> None:
+        import threading
+        import time
+        from unittest.mock import MagicMock
+        from metrox_linux.web_ui import ScannerSession
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = ScannerSession(out_dir=tmp)
+            try:
+                sess._dev = MagicMock()  # type: ignore[assignment]
+                sess.mode = "laser"
+                sess.manual = False
+                sess.exposure = 1265
+                sess.gain = 6
+
+                # '+' switches to manual exposure and steps up monotonically on the 50us grid
+                sess._handle_hardware_button("plus")
+                self.assertTrue(sess.manual)
+                self.assertEqual(sess.exposure, 1350)
+                self.assertEqual(sess.hw_button_seq, 1)
+                self.assertEqual(sess.last_hw_button, "plus")
+                sess._dev.set_laser_enabled.assert_called_once_with(True)
+                sess._dev.set_exposure_gain.assert_called_with(1350, 6)
+
+                sess._handle_hardware_button("plus")
+                self.assertEqual(sess.exposure, 1450)
+                sess.exposure = 2950
+                sess._handle_hardware_button("plus")
+                self.assertEqual(sess.exposure, 3000)
+                sess._handle_hardware_button("plus")
+                self.assertEqual(sess.exposure, 3000)
+
+                # '-' switches to / stays in manual mode and clamps at 100us
+                sess._handle_hardware_button("minus")
+                self.assertEqual(sess.exposure, 2900)
+                sess.exposure = 150
+                sess._handle_hardware_button("minus")
+                self.assertEqual(sess.exposure, 100)
+                sess._handle_hardware_button("minus")
+                self.assertEqual(sess.exposure, 100)
+
+                # 'M' toggles manual/auto exposure and laser preview emitter when idle
+                sess._dev.set_laser_enabled.reset_mock()
+                sess._handle_hardware_button("menu")
+                self.assertFalse(sess.manual)
+                self.assertEqual(sess.last_hw_button, "menu")
+                sess._dev.set_laser_enabled.assert_called_once_with(False)
+
+                sess._handle_hardware_button("menu")
+                self.assertTrue(sess.manual)
+                sess._dev.set_laser_enabled.assert_called_with(True)
+
+                # Play button starts/stops scan on background thread with 0.5s debounce
+                start_ev = threading.Event()
+                stop_ev = threading.Event()
+                sess.start_scan = MagicMock(side_effect=lambda *a, **kw: (start_ev.set(), True)[1])  # type: ignore[method-assign]
+                sess.stop_scan_and_fuse = MagicMock(side_effect=lambda: stop_ev.set())  # type: ignore[method-assign]
+
+                sess.scanning = False
+                sess._handle_hardware_button("play")
+                self.assertTrue(start_ev.wait(timeout=2.0))
+                sess.start_scan.assert_called_once()
+                for _ in range(50):
+                    if not sess._play_toggle_busy:
+                        break
+                    time.sleep(0.01)
+                self.assertFalse(sess._play_toggle_busy)
+
+                # Immediate bounce press within 0.5s must be ignored
+                prev_seq = sess.hw_button_seq
+                sess._handle_hardware_button("play")
+                self.assertEqual(sess.hw_button_seq, prev_seq)
+                sess.start_scan.assert_called_once()
+
+                # Play press while scanning stops scan
+                sess._last_play_btn_ts -= 0.6
+                sess.scanning = True
+                sess._handle_hardware_button("play")
+                self.assertTrue(stop_ev.wait(timeout=2.0))
+                sess.stop_scan_and_fuse.assert_called_once()
+                for _ in range(50):
+                    if not sess._play_toggle_busy:
+                        break
+                    time.sleep(0.01)
+                self.assertFalse(sess._play_toggle_busy)
+
+                # Buttons are ignored while fusing
+                sess.scanning = False
+                sess.fusing = True
+                sess._last_play_btn_ts -= 0.6
+                prev_seq = sess.hw_button_seq
+                prev_exp = sess.exposure
+                sess._handle_hardware_button("play")
+                sess._handle_hardware_button("plus")
+                self.assertEqual(sess.hw_button_seq, prev_seq)
+                self.assertEqual(sess.exposure, prev_exp)
+            finally:
+                sess._turntable.shutdown()
 
 
 if __name__ == "__main__":

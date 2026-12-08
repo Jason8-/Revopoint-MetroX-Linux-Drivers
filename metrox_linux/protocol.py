@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from typing import Optional
 
 VENDOR_ID = 0x2207
 PRODUCT_ID = 0x110C
@@ -43,6 +44,29 @@ SUB_SHELL = 0x1000
 CMD_LONG_SHELL = 0x0100
 CMD_IMU = 0x0104
 CMD_REG_OP = 0x0506
+
+# Embedded 100-byte ExtraInfo header at offset 0 of raw DepthCam UVC frames
+FRAME_META_MAGIC = b"abcd"
+FRAME_META_HEADER_LEN = 100
+
+HW_KEY_CODE_PLAY = 0x72
+HW_KEY_CODE_PLUS = 0x73
+HW_KEY_CODE_MINUS = 0x8B
+HW_KEY_CODE_MENU = 0x9E
+HW_KEY_CODE_LEGACY_PLAY = 0x48
+HW_KEY_CODE_LEGACY_PLUS = 0x60
+HW_KEY_CODE_LEGACY_MINUS = 0x55
+SWAPPED_PLAY_MENU_PREFIXES = ("1L3", "2L3", "0L5", "1L5")
+
+
+@dataclass(frozen=True)
+class FrameButtonState:
+    """Button status fields embedded in the first 16 bytes of a DepthCam UVC frame."""
+
+    key_code: int
+    key_level: int
+    key_time_ms: int
+    frame_tag: int
 
 
 @dataclass(frozen=True)
@@ -109,3 +133,83 @@ def preisp_cmd(reg: int, *args: int | str, target: str = "/dev/rk_preisp") -> st
     if arg_str:
         return f"echo s 0x{reg:x} {arg_str} > {target}"
     return f"echo s 0x{reg:x} > {target}"
+
+
+def parse_frame_button_header(buf: bytes | bytearray | memoryview) -> Optional[FrameButtonState]:
+    """Parse the 16-byte hardware button prefix of a 100-byte DepthCam ExtraInfo frame header."""
+    if len(buf) < 16 or bytes(buf[:4]) != FRAME_META_MAGIC:
+        return None
+    _, frame_tag, key_code, key_level, _, key_time_ms = struct.unpack_from("<4sIBBHI", buf, 0)
+    return FrameButtonState(
+        key_code=key_code,
+        key_level=key_level,
+        key_time_ms=key_time_ms,
+        frame_tag=frame_tag,
+    )
+
+
+_FIXED_BUTTON_MAP: dict[int, str] = {
+    HW_KEY_CODE_PLUS: "plus",
+    HW_KEY_CODE_LEGACY_PLUS: "plus",
+    HW_KEY_CODE_MINUS: "minus",
+    HW_KEY_CODE_LEGACY_MINUS: "minus",
+    HW_KEY_CODE_LEGACY_PLAY: "play",
+}
+
+
+def map_button_code(key_code: int, serial: str = "") -> Optional[str]:
+    """Map a Linux ev.code hardware key value to 'play', 'plus', 'minus', 'menu', or None."""
+    code = int(key_code) & 0xFF
+    if code in _FIXED_BUTTON_MAP:
+        return _FIXED_BUTTON_MAP[code]
+    swapped = len(serial) >= 16 and serial[13:16] in SWAPPED_PLAY_MENU_PREFIXES
+    if code == HW_KEY_CODE_PLAY:
+        return "menu" if swapped else "play"
+    if code == HW_KEY_CODE_MENU:
+        return "play" if swapped else "menu"
+    return None
+
+
+class HardwareButtonTracker:
+    """Stateful edge detector converting per-frame button headers into single press actions."""
+
+    def __init__(self, serial: str = "") -> None:
+        """Initialize the tracker with an optional scanner serial number."""
+        self.serial = serial
+        self._seen_frames = 0
+        self._last_time_ms: Optional[int] = None
+        self._pressed_active = False
+        self._pressed_code: Optional[int] = None
+
+    def reset(self) -> None:
+        """Reset seeding state (e.g. after a full scanner reboot)."""
+        self._seen_frames = 0
+        self._last_time_ms = None
+        self._pressed_active = False
+        self._pressed_code = None
+
+    def update(self, state: Optional[FrameButtonState]) -> Optional[str]:
+        """Process one frame header and return a button name on a new press/tap, else None."""
+        if state is None:
+            return None
+        self._seen_frames += 1
+        if self._seen_frames <= 2:
+            # Seed initial boot sentinel / prior button state without firing a spurious event
+            self._last_time_ms = state.key_time_ms
+            self._pressed_active = state.key_level == 1
+            self._pressed_code = state.key_code if state.key_level == 1 else None
+            return None
+        if state.key_time_ms == self._last_time_ms:
+            return None
+        self._last_time_ms = state.key_time_ms
+        if state.key_level == 1:
+            self._pressed_active = True
+            self._pressed_code = state.key_code
+            return map_button_code(state.key_code, self.serial)
+        was_matching_press = self._pressed_active and self._pressed_code == state.key_code
+        self._pressed_active = False
+        self._pressed_code = None
+        if was_matching_press:
+            return None
+        # Handle fast taps where both down and up edges occurred between frames
+        return map_button_code(state.key_code, self.serial)
