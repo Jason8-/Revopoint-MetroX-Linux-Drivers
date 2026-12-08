@@ -20,6 +20,25 @@ from .calibration import RgbCalibration, load_rgb_calibration, parse_camparam_ya
 from .device import MetroXDevice, find_v4l2_devices, preisp_cmd
 from .scanner import IncrementalFuser, build_poisson_mesh
 
+
+def _normalize_mode(mode: str, high_res: Optional[bool] = None) -> tuple[str, bool]:
+    """Map UI/API mode strings ('full-field', 'laser-800', 'laser-2mp', 'laser') to (mode, high_res)."""
+    m = (mode or "full-field").strip().lower()
+    if m == "laser-2mp":
+        return "laser", True
+    if m == "laser-800":
+        return "laser", False
+    if m == "laser":
+        return "laser", bool(high_res) if high_res is not None else False
+    return "full-field", False
+
+
+def _mode_key(mode: str, high_res: bool) -> str:
+    if mode == "laser":
+        return "laser-2mp" if high_res else "laser-800"
+    return "full-field"
+
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -40,10 +59,21 @@ HTML_PAGE = """<!DOCTYPE html>
   .state-banner { margin-top: 10px; padding: 8px 10px; border-radius: 6px; font-size: 13px; font-weight: 600; text-align: center; border: 1px solid #30363d; background: #0d1117; color: #8b949e; }
   .state-scanning { background: rgba(35, 134, 54, 0.22); border-color: #2ea043; color: #3fb950; }
   .state-fusing { background: rgba(210, 153, 34, 0.22); border-color: #d29922; color: #e3b341; }
-  .state-tuning { background: rgba(31, 111, 235, 0.22); border-color: #388bfd; color: #79c0ff; }
+  .state-tuning, .state-switching { background: rgba(31, 111, 235, 0.22); border-color: #388bfd; color: #79c0ff; }
+  .state-error { background: rgba(218, 54, 51, 0.25); border-color: #f85149; color: #ff7b72; }
+  .track-banner { margin-top: 8px; padding: 8px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; border: 1px solid #30363d; background: #0d1117; color: #8b949e; }
+  .track-ok { background: rgba(35, 134, 54, 0.16); border-color: #2ea043; color: #3fb950; }
+  .track-recovered { background: rgba(31, 111, 235, 0.18); border-color: #388bfd; color: #79c0ff; }
+  .track-degraded { background: rgba(210, 153, 34, 0.24); border-color: #d29922; color: #f0b72f; }
+  .track-lost { background: rgba(218, 54, 51, 0.30); border-color: #f85149; color: #ff7b72; animation: pulseWarn 1.1s infinite; }
+  @keyframes pulseWarn { 0%,100% { opacity: 1; } 50% { opacity: 0.65; } }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
+  .metric-box { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 6px 8px; font-size: 11px; color: #8b949e; }
+  .metric-box b { display: block; font-size: 13px; color: #e6edf3; font-family: monospace; margin-top: 2px; }
   .btn-start { background: #238636; border-color: #2ea043; }
   .btn-stop { background: #da3633; border-color: #f85149; }
   .btn-sec { background: #1f6feb; border-color: #388bfd; }
+  .btn-warn { background: #21262d; border-color: #6e7681; }
   .btn-sm { padding: 4px 8px; font-size: 11px; width: auto; }
   .history { margin-top: 12px; max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
   .hist-item { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px; font-size: 12px; }
@@ -58,27 +88,37 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="grid">
     <div class="card">
       <label>Scan Mode</label>
-      <select id="mode">
-        <option value="full-field">Full-Field (Structured Light)</option>
-        <option value="laser">Blue Laser (Parallel Lines)</option>
+      <select id="mode" onchange="applyConfig()">
+        <option value="full-field">Full-Field (Structured Light 800x600)</option>
+        <option value="laser-800">Blue Laser (Fast 800x600)</option>
+        <option value="laser-2mp">Blue Laser (High-Detail 2MP 1600x1200)</option>
       </select>
-      <label class="check-row"><input id="highRes" type="checkbox" onchange="applyConfig()"> 2MP High-Res (1600x1200, Laser)</label>
-      <label class="check-row"><input id="rgbColor" type="checkbox" checked onchange="applyConfig()"> RGB Color Mapping</label>
+      <label class="check-row"><input id="rgbColor" type="checkbox" checked onchange="applyConfig()"> RGB Color Mapping <span id="rgbHint" style="color:#8b949e;font-size:11px;margin-left:4px"></span></label>
       <label class="check-row"><input id="manual" type="checkbox" onchange="applyConfig()"> Manual Exposure &amp; Gain</label>
-      <label>Exposure (us): <span id="expVal">1000</span></label>
-      <input id="exposure" type="range" min="100" max="3000" step="50" value="1000" disabled
+      <label>Exposure (us): <span id="expVal">1350</span></label>
+      <input id="exposure" type="range" min="100" max="3000" step="50" value="1350" disabled
              oninput="expVal.textContent=this.value">
-      <label>Gain: <span id="gainVal">5</span></label>
-      <input id="gain" type="range" min="1" max="15" step="1" value="5" disabled
+      <label>Gain: <span id="gainVal">8</span></label>
+      <input id="gain" type="range" min="1" max="15" step="1" value="8" disabled
              oninput="gainVal.textContent=this.value">
       <div class="row">
         <button id="btnApply" class="btn-sec" onclick="applyConfig()">Apply Settings</button>
+        <button id="btnReset" class="btn-warn" onclick="resetCamera()">Reset Camera</button>
       </div>
       <div class="row">
         <button id="btnStart" class="btn-start" onclick="startScan()">Start Scan</button>
         <button id="btnStop" class="btn-stop" onclick="stopScan()" disabled>Stop &amp; Fuse</button>
       </div>
       <div id="stateBanner" class="state-banner">Status: Waiting (Idle)</div>
+      <div id="trackingBanner" class="track-banner">Tracking: Ready</div>
+      <div class="metrics">
+        <div class="metric-box">FPS<b id="mFps">0.0</b></div>
+        <div class="metric-box">Kept<b id="mKept">100%</b></div>
+        <div class="metric-box">Markers<b id="mMarkers">0</b></div>
+        <div class="metric-box">Recoveries<b id="mRecov">0</b></div>
+        <div class="metric-box">RMSE (mm)<b id="mRmse">0.00</b></div>
+        <div class="metric-box">Camera<b id="mCam">ready</b></div>
+      </div>
       <label>Scan History</label>
       <div class="history" id="history">Loading...</div>
       <div class="status" id="status">Initializing...</div>
@@ -91,8 +131,8 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 <script>
 const elMode = document.getElementById('mode');
-const elHighRes = document.getElementById('highRes');
 const elRgbColor = document.getElementById('rgbColor');
+const elRgbHint = document.getElementById('rgbHint');
 const elManual = document.getElementById('manual');
 const elExp = document.getElementById('exposure');
 const elGain = document.getElementById('gain');
@@ -101,9 +141,17 @@ const elGainVal = document.getElementById('gainVal');
 const elHistory = document.getElementById('history');
 const elStatus = document.getElementById('status');
 const elBtnApply = document.getElementById('btnApply');
+const elBtnReset = document.getElementById('btnReset');
 const elBtnStart = document.getElementById('btnStart');
 const elBtnStop = document.getElementById('btnStop');
 const elStateBanner = document.getElementById('stateBanner');
+const elTrackBanner = document.getElementById('trackingBanner');
+const elMFps = document.getElementById('mFps');
+const elMKept = document.getElementById('mKept');
+const elMMarkers = document.getElementById('mMarkers');
+const elMRecov = document.getElementById('mRecov');
+const elMRmse = document.getElementById('mRmse');
+const elMCam = document.getElementById('mCam');
 
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {}) });
@@ -115,11 +163,15 @@ function syncSliderLock(busy) {
 }
 function applyConfig() {
   syncSliderLock(false);
-  post('/api/config', { mode: elMode.value, high_res: elHighRes.checked, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
+  post('/api/config', { mode: elMode.value, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
+}
+async function resetCamera() {
+  elBtnReset.disabled = true;
+  await post('/api/camera/reset', {});
 }
 async function startScan() {
   elBtnStart.disabled = true;
-  await post('/api/scan/start', { mode: elMode.value, high_res: elHighRes.checked, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
+  await post('/api/scan/start', { mode: elMode.value, rgb_color: elRgbColor.checked, manual: elManual.checked, exposure: +elExp.value, gain: +elGain.value });
 }
 function stopScan() {
   post('/api/scan/stop', {});
@@ -237,22 +289,49 @@ setInterval(async () => {
     const s = await (await fetch('/api/status')).json();
     const st = s.state || (s.fusing ? 'fusing' : (s.scanning ? 'scanning' : 'idle'));
     const busy = st !== 'idle';
-    if (document.activeElement !== elMode || busy) elMode.value = s.mode;
+    const modeKey = s.mode_key || (s.mode === 'laser' ? (s.high_res ? 'laser-2mp' : 'laser-800') : 'full-field');
+    if (document.activeElement !== elMode || busy) elMode.value = modeKey;
     elMode.disabled = busy;
-    elHighRes.disabled = busy;
-    elRgbColor.disabled = busy;
-    elManual.disabled = busy;
-    elBtnApply.disabled = busy;
+    elRgbColor.disabled = busy || modeKey === 'laser-2mp';
+    elRgbHint.textContent = modeKey === 'laser-2mp' ? '(paused in 2MP)' : '';
+    elManual.disabled = s.fusing || st === 'switching' || st === 'recovering';
+    elBtnApply.disabled = s.fusing || st === 'switching' || st === 'recovering';
+    elBtnReset.disabled = !!(s.scanning || s.fusing || st === 'switching' || st === 'recovering' || st === 'tuning');
     elBtnStart.disabled = busy;
     elBtnStop.disabled = !s.scanning;
     elManual.checked = !!s.manual;
-    elHighRes.checked = !!s.high_res;
     elRgbColor.checked = !!s.rgb_color;
-    syncSliderLock(busy);
-    elStateBanner.className = 'state-banner' + (st === 'scanning' ? ' state-scanning' : (st === 'fusing' ? ' state-fusing' : (st === 'tuning' ? ' state-tuning' : '')));
+    syncSliderLock(s.fusing || st === 'switching' || st === 'recovering');
+    const stClass = st === 'scanning' ? ' state-scanning'
+      : (st === 'fusing' ? ' state-fusing'
+      : ((st === 'tuning' || st === 'switching' || st === 'recovering') ? ' state-switching'
+      : (st === 'error' ? ' state-error' : '')));
+    elStateBanner.className = 'state-banner' + stClass;
     elStateBanner.textContent = st === 'scanning'
       ? `Status: Scanning (${s.accepted_frames}/${s.captured_frames} frames, ${s.last_points} pts)`
-      : (st === 'fusing' ? 'Status: Fusing & Saving Mesh...' : (st === 'tuning' ? 'Status: Auto-tuning Laser...' : 'Status: Waiting (Idle)'));
+      : (st === 'fusing' ? 'Status: Fusing & Saving Mesh...'
+      : (st === 'tuning' ? 'Status: Auto-tuning Laser...'
+      : (st === 'switching' ? 'Status: Switching Camera Mode...'
+      : (st === 'recovering' ? 'Status: Recovering Camera Stream...'
+      : (st === 'error' ? `Status: Camera Error — Click Reset Camera` : 'Status: Waiting (Idle)')))));
+    const ts = s.tracking_state || 'idle';
+    elTrackBanner.className = 'track-banner' + (
+      ts === 'lost' ? ' track-lost'
+      : (ts === 'degraded' ? ' track-degraded'
+      : (ts === 'recovered' ? ' track-recovered'
+      : (ts === 'ok' ? ' track-ok' : '')))
+    );
+    elTrackBanner.textContent = s.tracking_warning
+      ? `Tracking (${ts.toUpperCase()}): ${s.tracking_warning}`
+      : (ts === 'ok' ? `Tracking: Locked (${s.kept_pct ?? 100}% kept)`
+      : (ts === 'recovered' ? `Tracking: Recovered automatically (${s.recovery_count || 0}x)`
+      : 'Tracking: Ready'));
+    elMFps.textContent = (s.fps ?? 0).toFixed(1);
+    elMKept.textContent = `${Math.round(s.kept_pct ?? 100)}%`;
+    elMMarkers.textContent = `${s.last_markers ?? 0}`;
+    elMRecov.textContent = `${s.recovery_count ?? 0}`;
+    elMRmse.textContent = (s.last_rmse ?? 0).toFixed(2);
+    elMCam.textContent = s.camera_state || 'ready';
     if (!s.manual) {
       elExp.value = s.exposure_us;
       elExpVal.textContent = s.exposure_us;
@@ -284,8 +363,9 @@ class ScannerSession:
         self.high_res = False
         self.rgb_color = True
         self.manual = False
-        self.exposure = 1200
-        self.gain = 6
+        self.exposure = 1350
+        self.gain = 8
+        self._preview_tick = 0
         self.scanning = False
         self.fusing = False
         self.captured_frames = 0
@@ -299,6 +379,13 @@ class ScannerSession:
         self._pause_rgb = False
         self._laser_warmup = False
         self._stop_flag = False
+        self._rgb_thread: Optional[threading.Thread] = None
+        self._rgb_paused_ack = threading.Event()
+        self.camera_state = "ready"
+        self._consec_read_fails = 0
+        self._recovering = False
+        self.fps: float = 0.0
+        self._last_frame_ts: float = 0.0
         self._pending_config: Optional[tuple] = None
         self._config_event = threading.Event()
         self._latest_scan_frame: Optional[tuple] = None
@@ -313,6 +400,8 @@ class ScannerSession:
         self._cap = None
         self._calib = None
         self._rgb_calib: Optional[RgbCalibration] = None
+        self._pending_reset = False
+        self._reset_event = threading.Event()
 
     def _use_2mp(self) -> bool:
         return self.high_res and self.mode == "laser"
@@ -320,23 +409,43 @@ class ScannerSession:
     def _open_cap(self) -> None:
         if not self._depth_dev:
             return
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
         w = 1600 if self._use_2mp() else 800
         h = 2400 if self._use_2mp() else 1200
         cap = cv2.VideoCapture(self._depth_dev, cv2.CAP_V4L2)
         if not cap.isOpened():
+            self.camera_state = "error"
             raise RuntimeError(f"Failed to open {self._depth_dev}")
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"Y16 "))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         for _ in range(1):
             cap.read()
+        if self.mode == "laser" and self._dev is not None:
+            laser_active = self.scanning or self.manual or self._laser_warmup
+            self._dev.activate_laser_stream(
+                exposure_us=self.exposure,
+                gain=self.gain,
+                laser_on=laser_active,
+                gain_reg="0x40" if self._use_2mp() else "0x10",
+            )
+            time.sleep(0.25)
+            cap.read()
         self._cap = cap
+        self._consec_read_fails = 0
+        self.camera_state = "ready"
 
     def _reset_uvc_format_yuy2(self) -> None:
-        """Toggle UVC to YUY2 and grab one frame so the ISP exits laser mode (0x3001 7)."""
+        """Reset RK pre-ISP to 800x600 and toggle UVC YUY2 cleanly when exiting laser/2MP mode."""
         if not self._depth_dev:
             return
+        if self._dev is not None:
+            self._dev.soft_reset_device(800, 600)
+            time.sleep(0.08)
         cap = cv2.VideoCapture(self._depth_dev, cv2.CAP_V4L2)
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUY2"))
@@ -345,7 +454,13 @@ class ScannerSession:
             cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
             cap.read()
             cap.release()
-            time.sleep(0.05)
+            time.sleep(0.15)
+
+    def _wait_rgb_paused(self, timeout: float = 1.5) -> None:
+        self._pause_rgb = True
+        if self._rgb_thread is not None and self._rgb_thread.is_alive():
+            self._rgb_paused_ack.wait(timeout=timeout)
+            time.sleep(0.25)
 
     def _rgb_loop(self) -> None:
         if not self._rgb_dev:
@@ -358,6 +473,7 @@ class ScannerSession:
             c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             c.set(cv2.CAP_PROP_FRAME_WIDTH, 1600)
             c.set(cv2.CAP_PROP_FRAME_HEIGHT, 1200)
+            self._rgb_paused_ack.clear()
             return c
 
         cap = open_rgb()
@@ -369,8 +485,10 @@ class ScannerSession:
                         cap.release()
                         cap = None
                         fail_cnt = 0
-                    time.sleep(0.25)
+                    self._rgb_paused_ack.set()
+                    time.sleep(0.1)
                     continue
+                self._rgb_paused_ack.clear()
                 if cap is None:
                     cap = open_rgb()
                     if cap is None:
@@ -408,29 +526,41 @@ class ScannerSession:
             self._dev.download_calibration(self.calib_path.parent)
         self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
         self._rgb_calib = load_rgb_calibration(self.calib_path.parent)
-        if self.mode != "laser":
-            self._reset_uvc_format_yuy2()
         self._apply_hardware(self.mode, self.exposure, self.gain, self.high_res)
-        self._open_cap()
+        time.sleep(0.15)
+        try:
+            self._open_cap()
+        except Exception:
+            self._reset_uvc_format_yuy2()
+            self._apply_hardware(self.mode, self.exposure, self.gain, self.high_res)
+            time.sleep(0.15)
+            self._open_cap()
 
         self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._capture_thread.start()
+        if self._rgb_dev and not self._use_2mp():
+            time.sleep(0.1)
         if self._rgb_dev:
-            threading.Thread(target=self._rgb_loop, daemon=True).start()
+            self._rgb_thread = threading.Thread(target=self._rgb_loop, daemon=True)
+            self._rgb_thread.start()
 
     def stop(self) -> None:
+        self.scanning = False
         self._stop_flag = True
         was_2mp = self._use_2mp()
         if self._capture_thread is not None and self._capture_thread.is_alive():
-            self._capture_thread.join(timeout=2.0)
+            self._capture_thread.join(timeout=3.0)
+        if self._rgb_thread is not None and self._rgb_thread.is_alive():
+            self._rgb_thread.join(timeout=2.0)
         if self._cap is not None:
             self._cap.release()
             self._cap = None
         if self._dev is not None:
             try:
                 if was_2mp:
-                    self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_1"))
-                    self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_2"))
+                    self._dev.soft_reset_device(800, 600)
+                self._dev.shell(preisp_cmd(0x48D, 0))
+                self._dev.shell(preisp_cmd(0x484, 0))
                 self._dev.shell("echo s 0xb05 0 > /dev/rk_preisp")
                 self._dev.shell("echo s 0xb01 0 > /dev/rk_preisp")
             except Exception:
@@ -449,7 +579,14 @@ class ScannerSession:
         if self._dev is not None:
             if mode == "laser":
                 laser_active = self.scanning or self.manual or self._laser_warmup
-                self._dev.configure_laser(width=w, height=h, exposure_us=exposure, gain=gain, laser_on=laser_active)
+                self._dev.configure_laser(
+                    width=w,
+                    height=h,
+                    exposure_us=exposure,
+                    gain=gain,
+                    laser_on=laser_active,
+                    keep_stream=True,
+                )
             else:
                 self._dev.configure_full_field(width=w, height=h, exposure_us=exposure, gain=gain, projector=True)
             self.last_message = f"Configured {mode} {w}x{h} (exp={exposure}us, gain={gain})"
@@ -463,10 +600,11 @@ class ScannerSession:
         high_res: Optional[bool] = None,
         rgb_color: Optional[bool] = None,
     ) -> None:
+        norm_mode, norm_hr = _normalize_mode(mode, high_res)
         with self.lock:
-            self._pending_config = (mode, exposure, gain, manual, high_res, rgb_color)
+            self._pending_config = (norm_mode, exposure, gain, manual, norm_hr, rgb_color)
             self._config_event.clear()
-        self._config_event.wait(timeout=20.0)
+        self._config_event.wait(timeout=45.0)
 
     def _auto_tune_exposure_gain(self, ir_left: np.ndarray, depth_u16: Optional[np.ndarray] = None) -> None:
         """Closed-loop auto exposure (0x911) and gain (0x706) when manual mode is disabled."""
@@ -481,20 +619,24 @@ class ScannerSession:
         if self.mode == "laser":
             sat_ratio = float((ir_left >= 254).mean())
             level = float(np.percentile(ir_left, 99.7))
+            med = float(np.median(ir_left))
             if self._use_2mp():
-                min_gain, max_gain = 6, 8
-                min_exp, max_exp = 1600, 2400
-                sat_hi = 0.06
-            else:
-                min_gain, max_gain = 5, 7
-                min_exp, max_exp = 1000, 1800
+                min_gain, max_gain = 4, 6
+                min_exp, max_exp = 900, 1500
                 sat_hi = 0.025
-            if sat_ratio > sat_hi:
+                med_hi = 24.0
+            else:
+                min_gain, max_gain = 3, 5
+                min_exp, max_exp = 650, 1200
+                sat_hi = 0.010
+                med_hi = 18.0
+            over_bright = sat_ratio > sat_hi or med > med_hi
+            if over_bright:
                 if new_gain > min_gain:
                     new_gain = max(min_gain, new_gain - 1)
                 else:
                     new_exp = max(min_exp, int(new_exp * 0.85))
-            elif level < 140.0 and sat_ratio < sat_hi * 0.5:
+            elif level < 140.0 and sat_ratio < sat_hi * 0.5 and med <= 18.0:
                 if new_exp < max_exp:
                     new_exp = min(max_exp, max(new_exp + 100, int(new_exp * 1.15)))
                 elif new_gain < max_gain:
@@ -505,20 +647,22 @@ class ScannerSession:
             obj = ir_left[(ir_left > 40) & (ir_left < 250)]
             level = float(np.percentile(obj, 90)) if len(obj) > 200 else 0.0
             depth_nz = int((depth_u16 > 0).sum()) if depth_u16 is not None else 0
-            # Keep gain >= 5 so the onboard structured-light decoder retains full depth density;
-            # adjust exposure first for IR brightness and raise gain when brightness is OK but depth is sparse.
-            if sat_ratio > 0.04 or level > 195.0:
+            # Keep white-plaster illumination strong enough for full-bust depth without saturation
+            if sat_ratio > 0.045 or level > 215.0:
                 if new_exp > 600:
                     new_exp = max(600, int(new_exp * 0.85))
                 elif new_gain > 5:
                     new_gain = max(5, new_gain - 1)
-            elif sat_ratio < 0.02 and level < 135.0:
-                if new_exp < 1800:
-                    new_exp = min(1800, max(new_exp + 150, int(new_exp * 1.15)))
-                elif new_gain < 8:
-                    new_gain = min(8, new_gain + 1)
-            elif sat_ratio < 0.02 and depth_nz < 15000 and new_gain < 8:
-                new_gain = min(8, new_gain + 1)
+            elif sat_ratio < 0.030 and level < 145.0:
+                if new_exp < 1500:
+                    new_exp = min(1500, max(new_exp + 100, int(new_exp * 1.15)))
+                elif new_gain < 9:
+                    new_gain = min(9, new_gain + 1)
+            elif sat_ratio < 0.030 and depth_nz < 16000:
+                if new_exp < 1500:
+                    new_exp = min(1500, max(new_exp + 100, int(new_exp * 1.15)))
+                elif new_gain < 9:
+                    new_gain = min(9, new_gain + 1)
 
         if new_exp != self.exposure or new_gain != self.gain:
             self.exposure = new_exp
@@ -561,7 +705,7 @@ class ScannerSession:
             if frame is None or self._fuser is None:
                 time.sleep(0.005 if self.mode == "laser" else 0.03)
                 continue
-            _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1], rgb_bgr=frame[2])
+            _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1], rgb_bgr=frame[2], ir_right=frame[3])
             self.captured_frames = self._fuser.frame_count
             self.accepted_frames = self._fuser.accepted_count
             self.last_points = len(self._fuser.global_pcd.points)
@@ -591,26 +735,33 @@ class ScannerSession:
         high_res: Optional[bool] = None,
         rgb_color: Optional[bool] = None,
     ) -> bool:
+        norm_mode, norm_hr = _normalize_mode(mode, high_res)
         with self.lock:
-            if self.scanning or self.fusing or self._laser_warmup:
+            if (
+                self.scanning
+                or self.fusing
+                or self._laser_warmup
+                or self.camera_state in ("switching", "recovering", "error")
+            ):
                 return False
-            self._laser_warmup = (mode == "laser" and not bool(manual if manual is not None else self.manual))
+            self._laser_warmup = (norm_mode == "laser" and not bool(manual if manual is not None else self.manual))
         try:
-            self.apply_config(mode, exposure, gain, manual=manual, high_res=high_res, rgb_color=rgb_color)
+            self.apply_config(norm_mode, exposure, gain, manual=manual, high_res=norm_hr, rgb_color=rgb_color)
             if self._calib is None:
                 self.last_message = "Calibration not loaded."
                 return False
             if self.mode == "laser" and not self.manual and self._dev is not None:
                 self._laser_warmup = True
                 self.last_message = "Auto-tuning laser exposure..."
-                self._dev.shell(preisp_cmd(0xB01, 1))
+                self._dev.set_laser_enabled(True)
                 time.sleep(1.5)
         finally:
             self._laser_warmup = False
+        need_laser_on = False
         with self.lock:
             self._latest_scan_frame = None
             self._current_scan_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            voxel = (0.12 if self._use_2mp() else 0.25) if self.mode == "laser" else (0.25 if self._use_2mp() else 0.5)
+            voxel = (0.15 if self._use_2mp() else 0.25) if self.mode == "laser" else 0.40
             rcal = self._rgb_calib if self.rgb_color else None
             self._fuser = IncrementalFuser(
                 self._calib, voxel_size=voxel, remove_plane=True, mode=self.mode, rgb_calib=rcal
@@ -621,25 +772,28 @@ class ScannerSession:
             self.last_tris = 0
             self._live_preview = ([], [])
             self.scanning = True
-            if self.mode == "laser" and self._dev is not None:
-                self._dev.shell(preisp_cmd(0xB01, 1))
+            need_laser_on = self.mode == "laser" and self._dev is not None
             self.last_message = f"Scanning ({self.mode}, {self._current_scan_id})..."
+        if need_laser_on and self._dev is not None:
+            self._dev.set_laser_enabled(True)
         self._scan_thread = threading.Thread(target=self._scan_worker, daemon=True)
         self._scan_thread.start()
         return True
 
     def stop_scan_and_fuse(self) -> None:
+        need_laser_off = False
         with self.lock:
             if not self.scanning:
                 return
             self.scanning = False
-            if self.mode == "laser" and not self.manual and self._dev is not None:
-                self._dev.shell(preisp_cmd(0xB01, 0))
+            need_laser_off = self.mode == "laser" and not self.manual and self._dev is not None
             fuser = self._fuser
             scan_thread = self._scan_thread
             scan_id = self._current_scan_id or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             self.fusing = True
             self.last_message = f"Finalizing {self.last_points} pts..."
+        if need_laser_off and self._dev is not None:
+            self._dev.set_laser_enabled(False)
 
         def _fuse() -> None:
             import open3d as o3d
@@ -666,11 +820,14 @@ class ScannerSession:
                     cols_fin = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in c_fin.tolist()]
                 self._live_preview = (sub_fin.tolist(), cols_fin)
                 if len(pcd.points) >= 500:
-                    if fuser.mode == "laser":
+                    tsdf_mesh = getattr(fuser, "last_tsdf_mesh", None)
+                    if fuser.mode != "laser" and tsdf_mesh is not None and len(tsdf_mesh.triangles) >= 500:
+                        mesh = tsdf_mesh
+                    elif fuser.mode == "laser":
                         p_depth = 9 if self._use_2mp() else 8
-                        s_iters = 6 if self._use_2mp() else 10
+                        s_iters = 6
                         mesh = build_poisson_mesh(
-                            pcd, depth=p_depth, density_quantile=0.005, max_dist_mm=4.0, smooth_iters=s_iters
+                            pcd, depth=p_depth, density_quantile=0.003, max_dist_mm=5.0, smooth_iters=s_iters
                         )
                     else:
                         mesh = build_poisson_mesh(pcd, depth=9)
@@ -684,25 +841,111 @@ class ScannerSession:
 
         threading.Thread(target=_fuse, daemon=True).start()
 
+    def _perform_reset(self) -> bool:
+        """Execute soft recovery, escalating to USB reset or scanner reboot on UVC EP0 wedge."""
+        if self._recovering or self._dev is None:
+            return False
+        self._recovering = True
+        self.camera_state = "recovering"
+        self.last_message = "Recovering camera stream..."
+        try:
+            self._wait_rgb_paused()
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
+                time.sleep(0.15)
+            self._latest_scan_frame = None
+            try:
+                if self.mode == "laser":
+                    self._reset_uvc_format_yuy2()
+                self._apply_hardware(self.mode, self.exposure, self.gain, high_res=self.high_res)
+                time.sleep(0.15)
+                self._open_cap()
+            except Exception as soft_exc:
+                self.last_message = f"Soft recovery failed ({soft_exc}); resetting USB..."
+                ok_hard = self._dev.hard_reset_usb(use_reboot=False)
+                if not ok_hard:
+                    self.last_message = "USB reset did not restore stream; rebooting scanner..."
+                    ok_hard = self._dev.hard_reset_usb(use_reboot=True)
+                else:
+                    v4l = find_v4l2_devices()
+                    if v4l.get("depth"):
+                        self._depth_dev = v4l["depth"][0]
+                        self._rgb_dev = v4l["rgb"][0] if v4l.get("rgb") else None
+                        try:
+                            self._apply_hardware(self.mode, self.exposure, self.gain, high_res=self.high_res)
+                            time.sleep(0.15)
+                            self._open_cap()
+                            ok_hard = True
+                        except Exception:
+                            ok_hard = self._dev.hard_reset_usb(use_reboot=True)
+                if not ok_hard:
+                    raise RuntimeError("Scanner recovery failed after reboot")
+                v4l = find_v4l2_devices()
+                if not v4l.get("depth"):
+                    raise RuntimeError("No DepthCam /dev/video* node after recovery")
+                self._depth_dev = v4l["depth"][0]
+                self._rgb_dev = v4l["rgb"][0] if v4l.get("rgb") else None
+                if self._cap is None:
+                    self._apply_hardware(self.mode, self.exposure, self.gain, high_res=self.high_res)
+                    time.sleep(0.15)
+                    self._open_cap()
+            time.sleep(0.1)
+            self._pause_rgb = self._use_2mp()
+            self._consec_read_fails = 0
+            self.camera_state = "ready"
+            res_lbl = "1600x1200" if self._use_2mp() else "800x600"
+            self.last_message = f"Camera ready ({self.mode} {res_lbl})"
+            return True
+        except Exception as exc:
+            self.camera_state = "error"
+            self.last_message = f"Camera recovery error: {exc}"
+            return False
+        finally:
+            self._recovering = False
+
+    def recover_camera(self, timeout: float = 40.0) -> bool:
+        """Trigger a safe recovery of pre-ISP and V4L2 without wedging the stream."""
+        with self.lock:
+            if self.scanning or self.fusing:
+                self.last_message = "Cannot reset camera while scan/fusion is active."
+                return False
+            self._reset_event.clear()
+            self._pending_reset = True
+        return self._reset_event.wait(timeout=timeout)
+
     def _capture_loop(self) -> None:
         while not self._stop_flag:
+            do_reset = False
             pending = None
             with self.lock:
-                if self._pending_config is not None:
+                if self._pending_reset:
+                    do_reset = True
+                    self._pending_reset = False
+                elif self._pending_config is not None:
                     pending = self._pending_config
                     self._pending_config = None
+            if do_reset:
+                try:
+                    self._perform_reset()
+                finally:
+                    self._reset_event.set()
+                continue
             if pending is not None:
                 prev_mode = self.mode
                 prev_hr = self.high_res
+                prev_2mp = self._use_2mp()
                 if pending[3] is not None:
                     self.manual = bool(pending[3])
-                if pending[5] is not None:
+                if pending[5] is not None and not (self.scanning or self.fusing):
                     self.rgb_color = bool(pending[5])
-                new_hr = bool(pending[4]) if pending[4] is not None else self.high_res
-                if pending[0] == prev_mode and (new_hr == prev_hr or pending[0] != "laser") and self._cap is not None and self._dev is not None:
+                new_mode = prev_mode if (self.scanning or self.fusing) else pending[0]
+                new_hr = prev_hr if (self.scanning or self.fusing) else (bool(pending[4]) if pending[4] is not None else self.high_res)
+                new_2mp = bool(new_hr and new_mode == "laser")
+                if new_mode == prev_mode and new_2mp == prev_2mp and self._cap is not None and self._dev is not None:
                     try:
                         if self.mode == "laser":
-                            self._dev.shell(preisp_cmd(0xB01, 1 if (self.scanning or self.manual or self._laser_warmup) else 0))
+                            self._dev.set_laser_enabled(self.scanning or self.manual or self._laser_warmup)
                         if self.manual:
                             self.exposure = pending[1]
                             self.gain = pending[2]
@@ -711,41 +954,65 @@ class ScannerSession:
                             f"Updated {self.mode} ({'manual' if self.manual else 'auto'}, "
                             f"exp={self.exposure}us, gain={self.gain})"
                         )
-                    finally:
-                        self._config_event.set()
-                else:
-                    self._pause_rgb = True
-                    time.sleep(0.3)
-                    if self._cap is not None:
-                        self._cap.release()
-                        self._cap = None
-                        time.sleep(0.05)
-                    try:
-                        if prev_mode == "laser" and pending[0] != "laser":
-                            if prev_hr and self._dev is not None:
-                                self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_1"))
-                                self._dev.shell(preisp_cmd(0x702, 800, 600, target="/dev/rk_preisp_2"))
-                                time.sleep(0.05)
-                            self._reset_uvc_format_yuy2()
-                        if pending[0] == "laser" and prev_mode != "laser" and not self.manual:
-                            exp_use, gain_use = (2000, 7) if new_hr else (1400, 6)
-                        elif pending[0] != "laser" and prev_mode == "laser" and not self.manual:
-                            exp_use, gain_use = 1200, 6
-                        else:
-                            exp_use, gain_use = pending[1], pending[2]
-                        self._apply_hardware(pending[0], exp_use, gain_use, high_res=new_hr)
-                        self._open_cap()
+                    except Exception as exc:
+                        self.last_message = f"Config update failed: {exc}"
                     finally:
                         self._pause_rgb = self._use_2mp()
                         self._config_event.set()
+                elif not (self.scanning or self.fusing):
+                    self.camera_state = "switching"
+                    self.last_message = f"Switching to {new_mode} {'1600x1200' if new_2mp else '800x600'}..."
+                    self._wait_rgb_paused()
+                    if self._cap is not None:
+                        self._cap.release()
+                        self._cap = None
+                        time.sleep(0.15)
+                    self._latest_scan_frame = None
+                    try:
+                        if prev_mode == "laser":
+                            self._reset_uvc_format_yuy2()
+                        mode_changed = (new_mode != prev_mode) or (new_2mp != prev_2mp)
+                        if not self.manual and mode_changed:
+                            if new_mode == "laser":
+                                exp_use, gain_use = (1250, 5) if new_2mp else (950, 4)
+                            else:
+                                exp_use, gain_use = 1350, 8
+                        else:
+                            exp_use, gain_use = pending[1], pending[2]
+                        self._apply_hardware(new_mode, exp_use, gain_use, high_res=new_hr)
+                        time.sleep(0.15)
+                        self._open_cap()
+                        time.sleep(0.1)
+                        self._pause_rgb = self._use_2mp()
+                        self.camera_state = "ready"
+                    except Exception as exc:
+                        self.camera_state = "error"
+                        self.last_message = f"Mode switch error ({exc}); recovering..."
+                        self._perform_reset()
+                    finally:
+                        self._config_event.set()
+                else:
+                    self._config_event.set()
             if self._cap is None:
                 time.sleep(0.05)
                 continue
             try:
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
-                    time.sleep(0.02)
+                    self._consec_read_fails += 1
+                    if self._consec_read_fails >= 5:
+                        self.last_message = "Camera V4L2 read stalled; auto-recovering..."
+                        self._perform_reset()
+                    else:
+                        time.sleep(0.05)
                     continue
+                self._consec_read_fails = 0
+                now_f = time.monotonic()
+                if self._last_frame_ts > 0.0:
+                    dt_f = max(1e-3, now_f - self._last_frame_ts)
+                    inst_fps = min(120.0, 1.0 / dt_f)
+                    self.fps = inst_fps if self.fps <= 0.0 else (0.85 * self.fps + 0.15 * inst_fps)
+                self._last_frame_ts = now_f
                 sw = 1600 if self._use_2mp() else 800
                 sh = 1200 if self._use_2mp() else 600
                 plane = sw * sh
@@ -762,9 +1029,13 @@ class ScannerSession:
                     if self.scanning:
                         rgb_snap = self.latest_rgb_bgr.copy() if (self.rgb_color and self.latest_rgb_bgr is not None) else None
                         if self.mode == "laser":
-                            self._latest_scan_frame = (ir_left, ir_right, rgb_snap)
+                            self._latest_scan_frame = (ir_left, ir_right, rgb_snap, None)
                         else:
-                            self._latest_scan_frame = (depth_u16, ir_left, rgb_snap)
+                            self._latest_scan_frame = (depth_u16, ir_left, rgb_snap, ir_right)
+
+                self._preview_tick += 1
+                if self.scanning and self._use_2mp() and (self._preview_tick % 2 != 0):
+                    continue
 
                 # Build side-by-side preview scaled to 800x600 per pane
                 l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
@@ -809,11 +1080,24 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
             elif self.path == "/api/status":
                 state = (
                     "fusing" if session.fusing
-                    else ("scanning" if session.scanning else ("tuning" if session._laser_warmup else "idle"))
+                    else (
+                        "scanning" if session.scanning
+                        else (
+                            "tuning" if session._laser_warmup
+                            else (session.camera_state if session.camera_state != "ready" else "idle")
+                        )
+                    )
+                )
+                fuser = session._fuser
+                kept_pct = (
+                    round(100.0 * session.accepted_frames / max(1, session.captured_frames), 1)
+                    if session.captured_frames > 0
+                    else 100.0
                 )
                 data = json.dumps({
                     "state": state,
                     "mode": session.mode,
+                    "mode_key": _mode_key(session.mode, session.high_res),
                     "high_res": session.high_res,
                     "rgb_color": session.rgb_color,
                     "manual": session.manual,
@@ -821,10 +1105,20 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     "gain": session.gain,
                     "scanning": session.scanning,
                     "fusing": session.fusing,
+                    "camera_state": session.camera_state,
+                    "fps": round(session.fps, 1),
                     "captured_frames": session.captured_frames,
                     "accepted_frames": session.accepted_frames,
+                    "kept_pct": kept_pct,
                     "last_points": session.last_points,
                     "last_tris": session.last_tris,
+                    "tracking_state": getattr(fuser, "tracking_state", "idle") if fuser else "idle",
+                    "tracking_warning": getattr(fuser, "tracking_warning", "") if fuser else "",
+                    "missed_streak": int(getattr(fuser, "missed_streak", 0)) if fuser else 0,
+                    "recovery_count": int(getattr(fuser, "recovery_count", 0)) if fuser else 0,
+                    "last_fitness": round(float(getattr(fuser, "last_fitness", 0.0)), 3) if fuser else 0.0,
+                    "last_rmse": round(float(getattr(fuser, "last_rmse", 0.0)), 3) if fuser else 0.0,
+                    "last_markers": int(getattr(fuser, "last_markers_count", 0)) if fuser else 0,
                     "message": session.last_message,
                 }).encode("utf-8")
                 self.send_response(200)
@@ -895,35 +1189,48 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8") or "{}")
             if self.path == "/api/config":
-                if session.scanning or session.fusing:
+                if session.scanning or session.fusing or session.camera_state in ("switching", "recovering"):
                     self.send_response(409)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(b'{"ok":false,"error":"Cannot change settings while scan/fuse is active."}')
+                    self.wfile.write(b'{"ok":false,"error":"Cannot change settings while scan/fuse/switch is active."}')
                     return
+                m, hr = _normalize_mode(payload.get("mode", session.mode), payload.get("high_res"))
                 session.apply_config(
-                    payload.get("mode", session.mode),
+                    m,
                     int(payload.get("exposure", session.exposure)),
                     int(payload.get("gain", session.gain)),
                     manual=payload.get("manual"),
-                    high_res=payload.get("high_res"),
+                    high_res=hr,
                     rgb_color=payload.get("rgb_color"),
                 )
             elif self.path == "/api/scan/start":
+                m, hr = _normalize_mode(payload.get("mode", session.mode), payload.get("high_res"))
                 started = session.start_scan(
-                    payload.get("mode", session.mode),
+                    m,
                     int(payload.get("exposure", session.exposure)),
                     int(payload.get("gain", session.gain)),
                     manual=payload.get("manual"),
-                    high_res=payload.get("high_res"),
+                    high_res=hr,
                     rgb_color=payload.get("rgb_color"),
                 )
                 if not started:
                     self.send_response(409)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(b'{"ok":false,"error":"Scan or fuse already in progress."}')
+                    self.wfile.write(b'{"ok":false,"error":"Scan, fuse, or camera transition in progress."}')
                     return
+            elif self.path == "/api/camera/reset":
+                ok = session.recover_camera()
+                self.send_response(200 if ok else 409)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {"ok": ok, "camera_state": session.camera_state, "message": session.last_message}
+                    ).encode("utf-8")
+                )
+                return
             elif self.path == "/api/scan/stop":
                 session.stop_scan_and_fuse()
             elif self.path == "/api/scans/delete":
