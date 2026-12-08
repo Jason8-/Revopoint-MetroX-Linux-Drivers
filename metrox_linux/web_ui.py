@@ -33,6 +33,7 @@ from .calibration import (
     parse_camparam_yaml,
 )
 from .device import MetroXDevice, find_v4l2_devices, preisp_cmd
+from .protocol import HardwareButtonTracker, parse_frame_button_header
 from .scanner import IncrementalFuser, build_poisson_mesh, classify_laser_bank, rectify_laser_pair
 
 
@@ -328,6 +329,7 @@ async function refreshHistory() {
   } catch (e) {}
 }
 let wasFusing = false;
+let lastHwBtnSeq = 0;
 let yaw = 0.4, pitch = 0.3, zoom = 1.0, drag = false, lx = 0, ly = 0;
 let livePts = [], liveCols = [], liveTotalPts = 0;
 const cv3 = document.getElementById('preview3d');
@@ -457,12 +459,13 @@ setInterval(async () => {
     elMRecov.textContent = `${s.recovery_count ?? 0}`;
     elMRmse.textContent = (s.last_rmse ?? 0).toFixed(2);
     elMCam.textContent = s.camera_state || 'ready';
-    if (!s.manual) {
+    if (!s.manual || (s.hw_button_seq && s.hw_button_seq !== lastHwBtnSeq)) {
       elExp.value = s.exposure_us;
       elExpVal.textContent = s.exposure_us;
       elGain.value = s.gain;
       elGainVal.textContent = s.gain;
     }
+    if (s.hw_button_seq) lastHwBtnSeq = s.hw_button_seq;
     const ttConn = !!s.tt_connected;
     elBtnBtDisc.disabled = !ttConn;
     elTtManual.checked = !!s.tt_manual;
@@ -569,6 +572,11 @@ class ScannerSession:
         self._rgb_calib: Optional[RgbCalibration] = None
         self._pending_reset = False
         self._reset_event = threading.Event()
+        self._btn_tracker = HardwareButtonTracker()
+        self.hw_button_seq: int = 0
+        self.last_hw_button: str = ""
+        self._last_play_btn_ts: float = 0.0
+        self._play_toggle_busy: bool = False
         tt_cfg = turntable_config_path if turntable_config_path is not None else (self.out_dir.parent / ".turntable.json")
         self._turntable = RevopointTurntableClient(config_path=tt_cfg)
         self._tt_user_disconnected: bool = False
@@ -710,6 +718,7 @@ class ScannerSession:
         if not self.calib_path.exists():
             self._dev.download_calibration(self.calib_path.parent)
         self._calib = parse_camparam_yaml(self.calib_path.read_text(encoding="utf-8", errors="replace"))
+        self._btn_tracker.serial = getattr(self._calib, "device_id", "") or ""
         self._factory_r1_r2 = load_factory_rectify_rotations(self.calib_path.parent, self._calib)
         self._rgb_calib = load_rgb_calibration(self.calib_path.parent)
         self._dev.soft_reset_device(800, 600)
@@ -1286,10 +1295,12 @@ class ScannerSession:
                 self._open_cap()
             except Exception as soft_exc:
                 self.last_message = f"Soft recovery failed ({soft_exc}); resetting USB..."
+                did_reboot = False
                 ok_hard = self._dev.hard_reset_usb(use_reboot=False)
                 if not ok_hard:
                     self.last_message = "USB reset did not restore stream; rebooting scanner..."
                     ok_hard = self._dev.hard_reset_usb(use_reboot=True)
+                    did_reboot = bool(ok_hard)
                 else:
                     v4l = find_v4l2_devices()
                     if v4l.get("depth"):
@@ -1302,8 +1313,11 @@ class ScannerSession:
                             ok_hard = True
                         except Exception:
                             ok_hard = self._dev.hard_reset_usb(use_reboot=True)
+                            did_reboot = bool(ok_hard)
                 if not ok_hard:
                     raise RuntimeError("Scanner recovery failed after reboot")
+                if did_reboot:
+                    self._btn_tracker.reset()
                 v4l = find_v4l2_devices()
                 if not v4l.get("depth"):
                     raise RuntimeError("No DepthCam /dev/video* node after recovery")
@@ -1336,6 +1350,83 @@ class ScannerSession:
             self._reset_event.clear()
             self._pending_reset = True
         return self._reset_event.wait(timeout=timeout)
+
+    def _handle_hardware_button(self, btn: str) -> None:
+        """Dispatch a physical scanner button press ('plus', 'minus', 'menu', 'play')."""
+        if btn in ("plus", "minus"):
+            need_laser_on = False
+            with self.lock:
+                if self.fusing or self.camera_state in ("switching", "recovering", "error"):
+                    return
+                was_manual = self.manual
+                self.manual = True
+                if btn == "plus":
+                    new_exp = min(3000, (int(self.exposure) // 50) * 50 + 100)
+                else:
+                    new_exp = max(100, ((int(self.exposure) + 49) // 50) * 50 - 100)
+                self.exposure = new_exp
+                gain_now = self.gain
+                need_laser_on = (
+                    self.mode == "laser"
+                    and not was_manual
+                    and not self.scanning
+                    and not self._laser_warmup
+                )
+                self.hw_button_seq += 1
+                self.last_hw_button = btn
+                sym = "+" if btn == "plus" else "-"
+                self.last_message = f"Button {sym}: manual exposure {new_exp}us (gain={gain_now})"
+            if self._dev is not None:
+                if need_laser_on:
+                    self._dev.set_laser_enabled(True)
+                self._dev.set_exposure_gain(new_exp, gain_now)
+            return
+
+        if btn == "menu":
+            laser_toggle = False
+            with self.lock:
+                if self.fusing or self.camera_state in ("switching", "recovering", "error"):
+                    return
+                self.manual = not self.manual
+                is_manual = self.manual
+                laser_toggle = (self.mode == "laser" and not self.scanning and not self._laser_warmup)
+                self.hw_button_seq += 1
+                self.last_hw_button = "menu"
+                self.last_message = f"Button M: {'manual' if is_manual else 'auto'} exposure"
+            if self._dev is not None and laser_toggle:
+                self._dev.set_laser_enabled(is_manual)
+            return
+
+        if btn == "play":
+            now = time.monotonic()
+            with self.lock:
+                if (
+                    (now - self._last_play_btn_ts) < 0.5
+                    or self.fusing
+                    or self._laser_warmup
+                    or self.camera_state in ("switching", "recovering", "error")
+                    or self._play_toggle_busy
+                ):
+                    return
+                self._last_play_btn_ts = now
+                self._play_toggle_busy = True
+                do_stop = self.scanning
+                snap = (self.mode, self.exposure, self.gain, self.manual, self.high_res, self.rgb_color)
+                self.hw_button_seq += 1
+                self.last_hw_button = "play"
+                self.last_message = "Button Play: stopping scan..." if do_stop else "Button Play: starting scan..."
+
+            def _toggle() -> None:
+                try:
+                    if do_stop:
+                        self.stop_scan_and_fuse()
+                    else:
+                        self.start_scan(snap[0], snap[1], snap[2], manual=snap[3], high_res=snap[4], rgb_color=snap[5])
+                finally:
+                    with self.lock:
+                        self._play_toggle_busy = False
+
+            threading.Thread(target=_toggle, daemon=True).start()
 
     def _capture_loop(self) -> None:
         while not self._stop_flag:
@@ -1454,7 +1545,11 @@ class ScannerSession:
                     raw_u8 = np.asarray(frame).view(np.uint8).reshape(-1)
                     if len(raw_u8) < plane * 2:
                         continue
+                    btn_state = parse_frame_button_header(raw_u8[:16].tobytes())
                     raw_l = raw_u8[:plane].reshape(raw_h, raw_w)
+                    if btn_state is not None:
+                        raw_l = raw_l.copy()
+                        raw_l[0, :24] = 0
                     raw_r = raw_u8[plane : plane * 2].reshape(raw_h, raw_w)
                     sw = 1600 if self._use_2mp() else 800
                     sh = 1200 if self._use_2mp() else 600
@@ -1470,6 +1565,9 @@ class ScannerSession:
                         ir_right = raw_r.copy()
                     depth_u16 = None
                     bank = classify_laser_bank(ir_left)
+                    btn_evt = self._btn_tracker.update(btn_state)
+                    if btn_evt:
+                        self._handle_hardware_button(btn_evt)
                     self._auto_tune_exposure_gain(ir_left, None)
                     with self.lock:
                         if self.scanning:
@@ -1488,10 +1586,16 @@ class ScannerSession:
                     if arr.dtype != np.uint16 or arr.shape != (sh * 2, sw):
                         arr = arr.view(np.uint16).reshape(sh * 2, sw)
                     depth_u16 = arr[:sh].copy()
+                    btn_state = parse_frame_button_header(depth_u16[0, :8].view(np.uint8).tobytes())
+                    if btn_state is not None:
+                        depth_u16[0, :50] = 0
                     raw_u8 = arr[sh : sh * 2].view(np.uint8).reshape(-1)
                     ir_left = raw_u8[:plane].reshape(sh, sw).copy()
                     ir_right = raw_u8[plane : plane * 2].reshape(sh, sw).copy()
                     bank = ""
+                    btn_evt = self._btn_tracker.update(btn_state)
+                    if btn_evt:
+                        self._handle_hardware_button(btn_evt)
                     self._auto_tune_exposure_gain(ir_left, depth_u16)
                     with self.lock:
                         if self.scanning:
@@ -1581,6 +1685,8 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     "manual": session.manual,
                     "exposure_us": session.exposure,
                     "gain": session.gain,
+                    "hw_button_seq": session.hw_button_seq,
+                    "last_hw_button": session.last_hw_button,
                     "scanning": session.scanning,
                     "fusing": session.fusing,
                     "camera_state": session.camera_state,
