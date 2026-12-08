@@ -1358,55 +1358,106 @@ class IncrementalFuser:
                         mls_r = 1.1 if self.voxel_size <= 0.2 else 1.8
                         mls_sig2 = 2.0 * (0.5 * mls_r) ** 2
                         mls_pts = np.asarray(pcd.points, dtype=np.float64).copy()
+                        try:
+                            from scipy.spatial import cKDTree as _cKDTree
+                        except ImportError:
+                            _cKDTree = None
                         for _ in range(2):
-                            tmp_pcd = o3d.geometry.PointCloud()
-                            tmp_pcd.points = o3d.utility.Vector3dVector(mls_pts)
-                            mls_tree = o3d.geometry.KDTreeFlann(tmp_pcd)
-                            new_pts = mls_pts.copy()
-                            keep_mls = np.ones(len(mls_pts), dtype=bool)
-                            for pi in range(len(mls_pts)):
-                                _, n_idx, n_d2 = mls_tree.search_radius_vector_3d(mls_pts[pi], mls_r)
-                                if len(n_idx) < 10:
-                                    _, n_idx, n_d2 = mls_tree.search_knn_vector_3d(mls_pts[pi], min(14, len(mls_pts)))
-                                if len(n_idx) < 6:
-                                    continue
-                                nb = mls_pts[n_idx]
-                                w = np.exp(-np.asarray(n_d2, dtype=np.float64) / mls_sig2)
-                                w_sum = float(w.sum())
-                                if w_sum <= 1e-12:
-                                    continue
-                                w /= w_sum
-                                ctr = (nb * w[:, None]).sum(axis=0)
-                                diff = nb - ctr
-                                _, _, vh_m = np.linalg.svd((diff * w[:, None]).T @ diff, full_matrices=False)
-                                loc = diff @ vh_m.T
-                                u_m, v_m, z_m = loc[:, 0], loc[:, 1], loc[:, 2]
-                                mat_a = np.column_stack((u_m * u_m, u_m * v_m, v_m * v_m, u_m, v_m, np.ones_like(u_m)))
-                                mat_aw = mat_a * np.sqrt(w)[:, None]
-                                coef, *_ = np.linalg.lstsq(
-                                    mat_aw.T @ mat_aw + 1e-4 * np.eye(6), mat_aw.T @ (z_m * np.sqrt(w)), rcond=None
-                                )
-                                q_m = (mls_pts[pi] - ctr) @ vh_m.T
+                            if _cKDTree is not None:
+                                tree_s = _cKDTree(mls_pts)
+                                k_mls = min(14, len(mls_pts))
+                                d_knn, idx_knn = tree_s.query(mls_pts, k=k_mls, workers=-1)
+                                nb = mls_pts[idx_knn]  # (N, K, 3)
+                                d2 = d_knn * d_knn
+                                # Keep neighbors within mls_r (always keep at least 6 nearest)
+                                in_r = d_knn <= mls_r
+                                too_few = in_r.sum(axis=1) < 6
+                                if np.any(too_few):
+                                    in_r[too_few, : min(6, k_mls)] = True
+                                w = np.where(in_r, np.exp(-d2 / mls_sig2), 0.0)
+                                w_sum = w.sum(axis=1, keepdims=True)
+                                ok_w = w_sum[:, 0] > 1e-12
+                                w[ok_w] /= w_sum[ok_w]
+                                ctr = (nb * w[:, :, None]).sum(axis=1)  # (N, 3)
+                                diff = nb - ctr[:, None, :]  # (N, K, 3)
+                                cov = np.einsum("nk,nki,nkj->nij", w, diff, diff)
+                                _, eigvecs = np.linalg.eigh(cov)  # ascending eigenvalues, smallest at col 0
+                                vh_m = eigvecs[:, :, ::-1].transpose(0, 2, 1)  # (N, 3, 3) rows=PCs, row2=normal
+                                loc = np.einsum("nki,nji->nkj", diff, vh_m)
+                                u_m, v_m, z_m = loc[:, :, 0], loc[:, :, 1], loc[:, :, 2]
+                                ones = np.ones_like(u_m)
+                                mat_a = np.stack((u_m * u_m, u_m * v_m, v_m * v_m, u_m, v_m, ones), axis=2)  # (N, K, 6)
+                                sw = np.sqrt(w)[:, :, None]
+                                mat_aw = mat_a * sw
+                                ata = np.einsum("nki,nkj->nij", mat_aw, mat_aw) + 1e-4 * np.eye(6)[None, :, :]
+                                atb = np.einsum("nki,nk->ni", mat_aw, z_m * np.sqrt(w))
+                                coef = np.linalg.solve(ata, atb[..., None])[..., 0]  # (N, 6)
+                                q_m = np.einsum("ni,nji->nj", mls_pts - ctr, vh_m)
                                 z_fit = (
-                                    coef[0] * q_m[0] ** 2
-                                    + coef[1] * q_m[0] * q_m[1]
-                                    + coef[2] * q_m[1] ** 2
-                                    + coef[3] * q_m[0]
-                                    + coef[4] * q_m[1]
-                                    + coef[5]
+                                    coef[:, 0] * q_m[:, 0] ** 2
+                                    + coef[:, 1] * q_m[:, 0] * q_m[:, 1]
+                                    + coef[:, 2] * q_m[:, 1] ** 2
+                                    + coef[:, 3] * q_m[:, 0]
+                                    + coef[:, 4] * q_m[:, 1]
+                                    + coef[:, 5]
                                 )
-                                if abs(q_m[2] - z_fit) > 1.2:
-                                    keep_mls[pi] = False
-                                else:
-                                    new_pts[pi] = ctr + np.array([q_m[0], q_m[1], z_fit]) @ vh_m
-                            mls_pts = new_pts[keep_mls]
+                                keep_mls = (~ok_w) | (np.abs(q_m[:, 2] - z_fit) <= 1.2)
+                                q_proj = np.stack((q_m[:, 0], q_m[:, 1], z_fit), axis=1)
+                                new_pts = np.where(ok_w[:, None], ctr + np.einsum("ni,nij->nj", q_proj, vh_m), mls_pts)
+                                mls_pts = new_pts[keep_mls]
+                            else:
+                                tmp_pcd = o3d.geometry.PointCloud()
+                                tmp_pcd.points = o3d.utility.Vector3dVector(mls_pts)
+                                mls_tree = o3d.geometry.KDTreeFlann(tmp_pcd)
+                                new_pts = mls_pts.copy()
+                                keep_mls = np.ones(len(mls_pts), dtype=bool)
+                                for pi in range(len(mls_pts)):
+                                    _, n_idx, n_d2 = mls_tree.search_radius_vector_3d(mls_pts[pi], mls_r)
+                                    if len(n_idx) < 10:
+                                        _, n_idx, n_d2 = mls_tree.search_knn_vector_3d(mls_pts[pi], min(14, len(mls_pts)))
+                                    if len(n_idx) < 6:
+                                        continue
+                                    nb = mls_pts[n_idx]
+                                    w = np.exp(-np.asarray(n_d2, dtype=np.float64) / mls_sig2)
+                                    w_sum = float(w.sum())
+                                    if w_sum <= 1e-12:
+                                        continue
+                                    w /= w_sum
+                                    ctr = (nb * w[:, None]).sum(axis=0)
+                                    diff = nb - ctr
+                                    _, _, vh_m = np.linalg.svd((diff * w[:, None]).T @ diff, full_matrices=False)
+                                    loc = diff @ vh_m.T
+                                    u_m, v_m, z_m = loc[:, 0], loc[:, 1], loc[:, 2]
+                                    mat_a = np.column_stack((u_m * u_m, u_m * v_m, v_m * v_m, u_m, v_m, np.ones_like(u_m)))
+                                    mat_aw = mat_a * np.sqrt(w)[:, None]
+                                    coef, *_ = np.linalg.lstsq(
+                                        mat_aw.T @ mat_aw + 1e-4 * np.eye(6), mat_aw.T @ (z_m * np.sqrt(w)), rcond=None
+                                    )
+                                    q_m = (mls_pts[pi] - ctr) @ vh_m.T
+                                    z_fit = (
+                                        coef[0] * q_m[0] ** 2
+                                        + coef[1] * q_m[0] * q_m[1]
+                                        + coef[2] * q_m[1] ** 2
+                                        + coef[3] * q_m[0]
+                                        + coef[4] * q_m[1]
+                                        + coef[5]
+                                    )
+                                    if abs(q_m[2] - z_fit) > 1.2:
+                                        keep_mls[pi] = False
+                                    else:
+                                        new_pts[pi] = ctr + np.array([q_m[0], q_m[1], z_fit]) @ vh_m
+                                mls_pts = new_pts[keep_mls]
                             if len(mls_pts) < 50:
                                 break
                         if len(mls_pts) >= 50:
                             if pcd.has_colors():
-                                col_tree = o3d.geometry.KDTreeFlann(pcd)
                                 old_cols = np.asarray(pcd.colors)
-                                mls_cols = np.array([old_cols[col_tree.search_knn_vector_3d(p, 1)[1][0]] for p in mls_pts])
+                                if _cKDTree is not None:
+                                    _, c_idx = _cKDTree(np.asarray(pcd.points)).query(mls_pts, k=1, workers=-1)
+                                    mls_cols = old_cols[c_idx]
+                                else:
+                                    col_tree = o3d.geometry.KDTreeFlann(pcd)
+                                    mls_cols = np.array([old_cols[col_tree.search_knn_vector_3d(p, 1)[1][0]] for p in mls_pts])
                                 pcd.points = o3d.utility.Vector3dVector(mls_pts)
                                 pcd.colors = o3d.utility.Vector3dVector(mls_cols)
                             else:
@@ -1414,22 +1465,33 @@ class IncrementalFuser:
                     pcd.estimate_normals(
                         o3d.geometry.KDTreeSearchParamHybrid(radius=max(2.6, self.voxel_size * 8.0), max_nn=40)
                     )
-                    raw_tree = o3d.geometry.KDTreeFlann(raw_pcd)
                     pcd_pts = np.asarray(pcd.points)
                     nrms = np.asarray(pcd.normals).copy()
                     k_view = min(10, len(views_cat))
-                    for pi in range(len(pcd_pts)):
-                        _, nn_i, _ = raw_tree.search_knn_vector_3d(pcd_pts[pi], k_view)
-                        mean_v = views_cat[nn_i].mean(axis=0)
-                        if float(np.dot(nrms[pi], mean_v)) < 0.0:
-                            nrms[pi] = -nrms[pi]
-                    pcd_tree = o3d.geometry.KDTreeFlann(pcd)
                     k_cons = min(15, len(pcd_pts))
-                    nrms_out = nrms.copy()
-                    for pi in range(len(pcd_pts)):
-                        _, nn_c, _ = pcd_tree.search_knn_vector_3d(pcd_pts[pi], k_cons)
-                        if float(np.dot(nrms[pi], nrms[nn_c].mean(axis=0))) < 0.0:
-                            nrms_out[pi] = -nrms[pi]
+                    if _cKDTree is not None:
+                        _, nn_i = _cKDTree(np.asarray(raw_pcd.points)).query(pcd_pts, k=k_view, workers=-1)
+                        mean_v = views_cat[nn_i].mean(axis=1) if k_view > 1 else views_cat[nn_i]
+                        flip_v = (nrms * mean_v).sum(axis=1) < 0.0
+                        nrms[flip_v] = -nrms[flip_v]
+                        _, nn_c = _cKDTree(pcd_pts).query(pcd_pts, k=k_cons, workers=-1)
+                        mean_n = nrms[nn_c].mean(axis=1) if k_cons > 1 else nrms[nn_c]
+                        flip_c = (nrms * mean_n).sum(axis=1) < 0.0
+                        nrms_out = nrms.copy()
+                        nrms_out[flip_c] = -nrms[flip_c]
+                    else:
+                        raw_tree = o3d.geometry.KDTreeFlann(raw_pcd)
+                        for pi in range(len(pcd_pts)):
+                            _, nn_i, _ = raw_tree.search_knn_vector_3d(pcd_pts[pi], k_view)
+                            mean_v = views_cat[nn_i].mean(axis=0)
+                            if float(np.dot(nrms[pi], mean_v)) < 0.0:
+                                nrms[pi] = -nrms[pi]
+                        pcd_tree = o3d.geometry.KDTreeFlann(pcd)
+                        nrms_out = nrms.copy()
+                        for pi in range(len(pcd_pts)):
+                            _, nn_c, _ = pcd_tree.search_knn_vector_3d(pcd_pts[pi], k_cons)
+                            if float(np.dot(nrms[pi], nrms[nn_c].mean(axis=0))) < 0.0:
+                                nrms_out[pi] = -nrms[pi]
                     pcd.normals = o3d.utility.Vector3dVector(nrms_out)
                 self.global_pcd = pcd
                 return pcd
@@ -1513,9 +1575,9 @@ def build_poisson_mesh(pcd, depth: int = 9, density_quantile: float = 0.01, max_
     if len(dens) > 0:
         remove_mask |= dens < np.quantile(dens, density_quantile)
     if len(pcd.points) > 0 and len(mv) > 0:
-        pcd_tree = o3d.geometry.KDTreeFlann(pcd)
-        max_d2 = max_dist_mm ** 2
-        far = np.array([pcd_tree.search_knn_vector_3d(v, 1)[2][0] > max_d2 for v in mv])
+        mv_pcd = o3d.geometry.PointCloud()
+        mv_pcd.points = mesh.vertices
+        far = np.asarray(mv_pcd.compute_point_cloud_distance(pcd)) > max_dist_mm
         remove_mask |= far
     mesh.remove_vertices_by_mask(remove_mask)
     if len(mesh.triangles) > 0:
