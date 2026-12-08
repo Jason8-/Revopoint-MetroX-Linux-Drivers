@@ -308,6 +308,453 @@ class MarkerAlignmentTests(unittest.TestCase):
         # Ensure marker pixels did not leak into extracted laser curves
         self.assertFalse(any((90 <= x <= 110) or (590 <= x <= 610) for x in merged))
 
+    def test_device_io_lock_and_mode_commands(self) -> None:
+        import threading
+        from metrox_linux.device import MetroXDevice
+
+        dev = MetroXDevice()
+        self.assertTrue(hasattr(dev, "_io_lock"))
+        cmds: list[str] = []
+        active_depth = [0]
+        max_concurrent = [0]
+
+        def fake_shell(cmd: str, wait_reply: bool = False):
+            with dev._io_lock:
+                active_depth[0] += 1
+                max_concurrent[0] = max(max_concurrent[0], active_depth[0])
+                cmds.append(cmd)
+                active_depth[0] -= 1
+            return None
+
+        dev.shell = fake_shell  # type: ignore[method-assign]
+        dev.configure_full_field(width=800, height=600, exposure_us=1200, gain=6, projector=True)
+        self.assertTrue(any("0x48d 0" in c.lower() for c in cmds))
+        self.assertTrue(any("0x707 150 500" in c.lower() for c in cmds))
+        self.assertTrue(any("0x484 1" in c.lower() for c in cmds))
+
+        cmds.clear()
+        dev.configure_laser(width=1600, height=1200, exposure_us=1100, gain=4, laser_on=False, keep_stream=True)
+        lowered = [c.lower() for c in cmds]
+        self.assertTrue(any("0x484 0" in c for c in lowered))
+        self.assertTrue(any("0x3001 7" in c for c in lowered))
+        self.assertTrue(any("0x903 0x40" in c for c in lowered))
+        self.assertTrue(any("0xb07 81" in c for c in lowered))
+        self.assertTrue(any("0x910 15000" in c for c in lowered))
+        self.assertTrue(any("0xb01 1" in c for c in lowered))
+        self.assertTrue(any("0x48d 0" in c for c in lowered))
+
+        cmds.clear()
+        dev.configure_laser(width=800, height=600, exposure_us=950, gain=4, laser_on=True)
+        lowered_800 = [c.lower() for c in cmds]
+        self.assertTrue(any("0x903 0x10" in c for c in lowered_800))
+        self.assertTrue(any("0xb07 58" in c for c in lowered_800))
+        self.assertTrue(any("0x910 7000" in c for c in lowered_800))
+
+        cmds.clear()
+        dev.set_laser_enabled(True, laser_power=200)
+        self.assertTrue(any("0xb01 1" in c.lower() for c in cmds))
+        self.assertTrue(any("0x48d 200" in c.lower() for c in cmds))
+
+        cmds.clear()
+        dev.soft_reset_device(800, 600)
+        lowered = [c.lower() for c in cmds]
+        self.assertTrue(any("0x702 800 600" in c and "rk_preisp_1" in c for c in lowered))
+        self.assertTrue(any("0x702 800 600" in c and "rk_preisp_2" in c for c in lowered))
+
+        cmds.clear()
+        dev.activate_laser_stream(exposure_us=1400, gain=6, laser_power=255, laser_on=True)
+        lowered = [c.lower() for c in cmds]
+        self.assertTrue(any("0x3001 7" in c for c in lowered))
+        self.assertTrue(any("0x903 0x40" in c for c in lowered))
+        self.assertTrue(any("0xb07 81" in c for c in lowered))
+        self.assertTrue(any("0x910 15000" in c for c in lowered))
+        self.assertTrue(any("0x48d 255" in c for c in lowered))
+        self.assertTrue(any("0xb04 1" in c for c in lowered))
+        self.assertFalse(any("0x702" in c for c in lowered))
+        self.assertFalse(any("0x483" in c for c in lowered))
+
+        cmds.clear()
+        dev.activate_laser_stream(exposure_us=950, gain=4, laser_power=255, laser_on=True, gain_reg="0x10")
+        lowered_s = [c.lower() for c in cmds]
+        self.assertTrue(any("0x903 0x10" in c for c in lowered_s))
+        self.assertTrue(any("0xb07 58" in c for c in lowered_s))
+        self.assertTrue(any("0x910 7000" in c for c in lowered_s))
+
+        errors: list[Exception] = []
+
+        def worker() -> None:
+            try:
+                for i in range(15):
+                    dev.set_exposure_gain(1000 + i * 10, 5)
+                    dev.set_laser_enabled(i % 2 == 0)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+    def test_hard_reset_usb_mocked(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import sys
+        import types
+        from metrox_linux.device import MetroXDevice
+
+        fake_usb_core = types.ModuleType("usb.core")
+        fake_usb_core.find = MagicMock(return_value=object())  # type: ignore[attr-defined]
+        fake_usb = types.ModuleType("usb")
+        fake_usb.core = fake_usb_core  # type: ignore[attr-defined]
+
+        dev = MetroXDevice()
+        mock_handle = MagicMock()
+        dev._dev = mock_handle
+        calls: list[str] = []
+        dev.close = lambda: (calls.append("close"), setattr(dev, "_dev", None))  # type: ignore[method-assign]
+        dev.connect = lambda send_xu_init=False: calls.append("connect")  # type: ignore[method-assign]
+        dev.send_uvc_xu_init = lambda: calls.append("xu_init")  # type: ignore[method-assign]
+        dev.shell = lambda cmd, wait_reply=False: calls.append(f"shell:{cmd}")  # type: ignore[method-assign]
+
+        with patch.dict(sys.modules, {"usb": fake_usb, "usb.core": fake_usb_core}):
+            with patch("metrox_linux.device.time.sleep", return_value=None):
+                with patch("metrox_linux.device.find_v4l2_devices", return_value={"depth": ["/dev/video4"], "rgb": ["/dev/video6"], "other": []}):
+                    ok_rst = dev.hard_reset_usb(use_reboot=False, wait_s=2.0)
+                    self.assertTrue(ok_rst)
+                    mock_handle.reset.assert_called_once()
+                    self.assertEqual(calls, ["close", "connect", "xu_init"])
+
+                    calls.clear()
+                    dev._dev = mock_handle
+                    ok_reb = dev.hard_reset_usb(use_reboot=True, wait_s=2.0)
+                    self.assertTrue(ok_reb)
+                    self.assertIn("shell:reboot", calls)
+                    self.assertIn("connect", calls)
+                    self.assertIn("xu_init", calls)
+
+    def test_clean_full_field_depth_strips_flying_edges(self) -> None:
+        import numpy as np
+        from metrox_linux.scanner import _clean_full_field_depth
+
+        d = np.zeros((60, 60), dtype=np.uint16)
+        d[15:45, 15:45] = 30000  # 300.0 mm smooth plateau
+        # Flying edge pixels along boundary jumping +120 mm
+        d[15, 15:45] = 42000
+        # Out-of-range pixels
+        d[5, 5] = 5000
+        d[5, 10:20] = 65000
+        # Isolated speckle
+        d[52, 52] = 28000
+        d[52, 53] = 28000
+
+        cleaned = _clean_full_field_depth(d, z_min_mm=120.0, z_max_mm=550.0, edge_thresh_mm=3.5)
+        self.assertTrue(np.all(cleaned[15, 15:45] == 0))
+        self.assertEqual(int(cleaned[5, 5]), 0)
+        self.assertTrue(np.all(cleaned[5, 10:20] == 0))
+        self.assertEqual(int(cleaned[52, 52]), 0)
+        interior = cleaned[20:40, 20:40]
+        self.assertTrue(np.all(interior >= 29900))
+        self.assertTrue(np.all(interior <= 30100))
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2") is not None, "opencv-python (cv2) not installed")
+    def test_normalize_mode_mappings(self) -> None:
+        from metrox_linux.web_ui import _mode_key, _normalize_mode
+
+        self.assertEqual(_normalize_mode("full-field"), ("full-field", False))
+        self.assertEqual(_normalize_mode("laser-800"), ("laser", False))
+        self.assertEqual(_normalize_mode("laser-2mp"), ("laser", True))
+        self.assertEqual(_normalize_mode("laser", True), ("laser", True))
+        self.assertEqual(_normalize_mode("laser", False), ("laser", False))
+        self.assertEqual(_mode_key("laser", True), "laser-2mp")
+        self.assertEqual(_mode_key("laser", False), "laser-800")
+        self.assertEqual(_mode_key("full-field", False), "full-field")
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("open3d") is not None and importlib.util.find_spec("cv2") is not None,
+        "open3d and cv2 required",
+    )
+    def test_tracking_states_and_relocalization(self) -> None:
+        import numpy as np
+        from metrox_linux.calibration import parse_camparam_yaml
+        from metrox_linux.scanner import IncrementalFuser
+
+        calib = parse_camparam_yaml(SAMPLE_YAML)
+        fuser = IncrementalFuser(calib, voxel_size=2.0, min_fitness=0.35, remove_plane=False, mode="full-field")
+
+        # Synthesize an asymmetric curved ridge so ICP has distinct yaw geometry
+        h, w = calib.height, calib.width
+        fx, fy = calib.camera_matrix_l[0][0], calib.camera_matrix_l[1][1]
+        cx, cy = calib.camera_matrix_l[0][2], calib.camera_matrix_l[1][2]
+        yy, xx = np.mgrid[120:440, 200:560]
+
+        def render_dome(yaw_deg: float) -> tuple[np.ndarray, np.ndarray]:
+            a = np.deg2rad(yaw_deg)
+            u0 = (xx - cx) / fx * 320.0
+            v0 = (yy - cy) / fy * 320.0
+            xr = u0 * np.cos(a) + v0 * 0.25 * np.sin(a)
+            z = 320.0 - 35.0 * np.exp(-((xr / 42.0) ** 2 + (v0 / 55.0) ** 2)) - 12.0 * np.sin(xr / 28.0) * np.exp(-(v0 / 60.0) ** 2)
+            mask = (xr * xr / (58.0 ** 2) + v0 * v0 / (70.0 ** 2)) <= 1.0
+            d = np.zeros((h, w), dtype=np.uint16)
+            d[yy[mask], xx[mask]] = np.rint(z[mask] * 100.0).astype(np.uint16)
+            ir = np.full((h, w), 120, dtype=np.uint8)
+            return d, ir
+
+        d0, ir0 = render_dome(0.0)
+        _, _, _, _, ok0 = fuser.add_frame(d0, ir0)
+        self.assertTrue(ok0)
+        self.assertEqual(fuser.tracking_state, "ok")
+
+        # 3 dropped frames transition tracking_state: degraded -> degraded -> lost
+        empty_d = np.zeros((h, w), dtype=np.uint16)
+        for expected_state in ("degraded", "degraded", "lost"):
+            _, _, _, _, acc = fuser.add_frame(empty_d, ir0)
+            self.assertFalse(acc)
+            self.assertEqual(fuser.tracking_state, expected_state)
+        self.assertEqual(fuser.missed_streak, 3)
+        self.assertNotEqual(fuser.tracking_warning, "")
+
+        # Next frame (matching reference geometry) should recover cleanly
+        d_rec, ir_rec = render_dome(2.0)
+        _, _, _, _, acc_rec = fuser.add_frame(d_rec, ir_rec)
+        self.assertTrue(acc_rec)
+        self.assertEqual(fuser.missed_streak, 0)
+        self.assertIn(fuser.tracking_state, ("ok", "recovered"))
+
+        # Explicit Laser _update_tracking cycle verification
+        lfuser = IncrementalFuser(calib, voxel_size=0.5, mode="laser")
+        lfuser._update_tracking(True, False, 1.0, 0.2, 8)
+        self.assertEqual(lfuser.tracking_state, "ok")
+        for s_exp in ("degraded", "degraded", "lost"):
+            lfuser._update_tracking(False, False, 0.0, 0.0, 1)
+            self.assertEqual(lfuser.tracking_state, s_exp)
+        lfuser._update_tracking(True, True, 0.8, 0.4, 7)
+        self.assertEqual(lfuser.tracking_state, "recovered")
+        self.assertEqual(lfuser.recovery_count, 1)
+
+    @unittest.skipUnless(importlib.util.find_spec("open3d") is not None, "open3d not installed")
+    def test_tsdf_finalize_outward_normals(self) -> None:
+        import numpy as np
+        from metrox_linux.calibration import parse_camparam_yaml
+        from metrox_linux.scanner import IncrementalFuser
+
+        calib = parse_camparam_yaml(SAMPLE_YAML)
+        fuser = IncrementalFuser(calib, voxel_size=2.0, remove_plane=False, mode="full-field")
+        h, w = calib.height, calib.width
+        fx, fy = calib.camera_matrix_l[0][0], calib.camera_matrix_l[1][1]
+        cx, cy = calib.camera_matrix_l[0][2], calib.camera_matrix_l[1][2]
+        yy, xx = np.mgrid[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]
+        u0 = (xx - cx) / fx * 300.0
+        v0 = (yy - cy) / fy * 300.0
+        r2 = u0 * u0 + v0 * v0
+        sph = r2 <= (40.0 ** 2)
+        z_surf = 300.0 - 25.0 * (1.0 - r2 / (40.0 ** 2))
+        d = np.zeros((h, w), dtype=np.uint16)
+        d[yy[sph], xx[sph]] = np.rint(z_surf[sph] * 100.0).astype(np.uint16)
+        ir = np.full((h, w), 160, dtype=np.uint8)
+
+        # Feed multiple views across >5 deg yaw so TSDF integrates keyframes cleanly
+        _, _, _, _, ok0 = fuser.add_frame(d, ir)
+        self.assertTrue(ok0)
+        self.assertGreater(len(fuser.keyframes), 0)
+        for ang_deg in (8.0, 16.0, 24.0):
+            a = np.deg2rad(ang_deg)
+            c_a, s_a = np.cos(a), np.sin(a)
+            t_kf = np.eye(4)
+            t_kf[:3, :3] = np.array([[c_a, 0.0, s_a], [0.0, 1.0, 0.0], [-s_a, 0.0, c_a]])
+            pivot = np.array([0.0, 0.0, 300.0])
+            t_kf[:3, 3] = pivot - t_kf[:3, :3] @ pivot
+            kf_idx = len(fuser.keyframes)
+            fuser.keyframes.append((fuser.keyframes[0][0], t_kf))
+            fuser._ff_tsdf_frames.append((d, np.repeat(ir[:, :, None], 3, axis=2), kf_idx))
+
+        out_pcd = fuser.finalize()
+        self.assertIsNotNone(fuser.last_tsdf_mesh)
+        self.assertGreater(len(out_pcd.points), 300)
+        self.assertTrue(out_pcd.has_normals())
+        pts = np.asarray(out_pcd.points)
+        nrms = np.asarray(out_pcd.normals)
+        # Camera at z~0 looking at dome centered at z~300 -> front normals must face camera (n_z < 0)
+        self.assertGreater(float((nrms[:, 2] < 0.0).mean()), 0.90)
+
+    def test_rectified_intrinsics_matches_q_frame(self) -> None:
+        import numpy as np
+        from metrox_linux.calibration import StereoCalibration
+        from metrox_linux.scanner import _rectified_intrinsics, _triangulate_raw_q
+
+        q_real = [
+            [1.0, 0.0, 0.0, -813.51129150390625],
+            [0.0, 1.0, 0.0, -1121.9173469543457],
+            [0.0, 0.0, 0.0, 2087.6420496156625],
+            [0.0, 0.0, -6.7365275499856447e-03, 6.5219427147479188],
+        ]
+        cal = StereoCalibration(
+            device_id="TEST",
+            last_time="20241222093130",
+            width=1600,
+            height=1200,
+            camera_matrix_l=[[2082.4, 0.0, 812.7], [0.0, 2082.4, 644.5], [0.0, 0.0, 1.0]],
+            dist_coeff_l=[0.0] * 5,
+            camera_matrix_r=[[2092.8, 0.0, 811.4], [0.0, 2092.8, 640.0], [0.0, 0.0, 1.0]],
+            dist_coeff_r=[0.0] * 5,
+            stereo_rotation=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            stereo_translation=[0.76, 145.11, 31.27],
+            p_l=[[2087.642, 0.0, 813.511, 0.0], [0.0, 2087.642, 1121.917, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            p_r=[[2087.642, 0.0, 813.511, 0.0], [0.0, 2087.642, 153.771, 309898.836], [0.0, 0.0, 1.0, 0.0]],
+            q_matrix=q_real,
+        )
+        u, v, d = 320.0, 210.0, 25.0
+        pts_q = _triangulate_raw_q([(u, v, d)], cal, 800, 600, 120.0, 550.0)
+        self.assertEqual(len(pts_q), 1)
+        fx, fy, cx, cy = _rectified_intrinsics(cal, 800, 600)
+        z = float(pts_q[0, 2])
+        p_rec = np.array([(u - cx) * z / fx, (v - cy) * z / fy, z])
+        self.assertLess(float(np.linalg.norm(p_rec - pts_q[0])), 1e-4)
+
+    def test_match_laser_curves_strict_one_to_one(self) -> None:
+        import numpy as np
+        from metrox_linux.calibration import parse_camparam_yaml
+        from metrox_linux.scanner import _match_laser_curves
+
+        cal = parse_camparam_yaml(SAMPLE_YAML)
+        cl = [{x: 240.0 + 0.1 * (x - 100) for x in range(100, 160)}]
+        # Cr0 matches all 60 cols at d ~ +20 px (Z ~ 310 mm); cr1 is a spurious parallel curve on cols 140..160
+        cr = [
+            {x: (240.0 + 0.1 * (x - 100)) - 20.0 for x in range(100, 160)},
+            {x: (240.0 + 0.1 * (x - 100)) - 5.0 for x in range(140, 160)},
+        ]
+        xyz = _match_laser_curves(cl, cr, cal, 800, 600, z_min_mm=120.0, z_max_mm=550.0)
+        # Strict 1-to-1 locking must only match cl[0] to cr[0] (~60 pts), never emitting cr[1] ghost points
+        self.assertLessEqual(len(xyz), 60)
+        self.assertGreaterEqual(len(xyz), 50)
+
+    @unittest.skipUnless(importlib.util.find_spec("open3d") is not None, "open3d not installed")
+    def test_full_field_posegraph_connected_on_gap(self) -> None:
+        import numpy as np
+        import open3d as o3d
+        from metrox_linux.calibration import parse_camparam_yaml
+        from metrox_linux.scanner import IncrementalFuser
+
+        cal = parse_camparam_yaml(SAMPLE_YAML)
+        fuser = IncrementalFuser(cal, voxel_size=2.0, remove_plane=False, mode="full-field")
+        # 7 keyframes where keyframe 3->4 has disjoint non-overlapping dummy patches forcing low ICP fitness
+        for i in range(7):
+            p = o3d.geometry.PointCloud()
+            off = 60.0 if i == 3 else 0.0
+            pts = np.column_stack((
+                np.linspace(-10 + off, 10 + off, 25),
+                np.linspace(-10, 10, 25),
+                np.full(25, 300.0) + 0.2 * np.sin(np.linspace(0, 3, 25)),
+            ))
+            p.points = o3d.utility.Vector3dVector(pts)
+            p.estimate_normals()
+            fuser.keyframes.append((p, np.eye(4)))
+            fuser._ff_kf_markers.append(np.empty((0, 3)))
+        fuser.global_pcd = fuser.keyframes[0][0]
+        res = fuser.finalize()
+        self.assertGreater(len(res.points), 0)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2") is not None, "opencv-python (cv2) not installed")
+    def test_clamped_marker_centroid_resists_laser_slash(self) -> None:
+        import numpy as np
+        from metrox_linux.scanner import _detect_markers_and_mask
+
+        img = np.full((1200, 1600), 15, dtype=np.uint8)
+        yy, xx = np.ogrid[:1200, :1600]
+        r2 = (xx - 400.0) ** 2 + (yy - 300.0) ** 2
+        img[r2 <= 64.0] = 75
+        # Saturated 255 laser stripe intersecting one side of the marker
+        img[(r2 <= 64.0) & (xx >= 404) & (xx <= 406)] = 255
+
+        markers, _ = _detect_markers_and_mask(img)
+        self.assertEqual(len(markers), 1)
+        cx, cy, _ = markers[0]
+        self.assertAlmostEqual(cx, 400.0, delta=0.5)
+        self.assertAlmostEqual(cy, 300.0, delta=0.5)
+
+    def test_align_by_markers_continuous_rejects_180_flip(self) -> None:
+        import numpy as np
+        from metrox_linux.scanner import _align_by_markers_ransac, _rot_step_deg
+
+        # Near-regular square + outer points where 4/8 match at 5 deg and an accidental 180 deg symmetry exists
+        ref_base = np.array([
+            [-40.0, -40.0, 300.0],
+            [40.0, -40.0, 300.0],
+            [40.0, 40.0, 300.0],
+            [-40.0, 40.0, 300.0],
+            [-75.0, 10.0, 305.0],
+            [68.0, -15.0, 295.0],
+            [12.0, 82.0, 310.0],
+            [-18.0, -78.0, 298.0],
+        ])
+        a = np.deg2rad(5.0)
+        r_small = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+        # First 4 markers undergo the true 5-deg rotation; 4 spurious detections mirror ref_base[4:8] by 180 deg
+        src_small = (r_small.T @ ref_base[:4].T).T
+        src_flip = np.vstack((src_small, -ref_base[4:8] * np.array([1.0, 1.0, -1.0]) + np.array([0.0, 0.0, 600.0])))
+
+        res = _align_by_markers_ransac(
+            src_flip, ref_base, init_transform=np.eye(4), inlier_thresh_mm=2.5, max_step_deg=35.0
+        )
+        self.assertIsNotNone(res)
+        t_est, n_inl, rmse = res
+        self.assertGreaterEqual(n_inl, 4)
+        self.assertLess(rmse, 0.2)
+        self.assertLess(_rot_step_deg(np.eye(4), t_est), 15.0)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2") is not None, "opencv-python (cv2) not installed")
+    def test_2mp_marker_detector_rejects_laser_stripe_and_bright_bust(self) -> None:
+        import numpy as np
+        from metrox_linux.scanner import _detect_markers_and_mask
+
+        img = np.full((1200, 1600), 15, dtype=np.uint8)
+        yy, xx = np.ogrid[:1200, :1600]
+        # 1. Valid dark-surround turntable marker (r=12, peak=240)
+        img[(xx - 300.0) ** 2 + (yy - 300.0) ** 2 <= 144.0] = 240
+        # 2. Bright highlight (r=12, peak=240) sitting on an illuminated bust region (intensity=52 < bin_thr)
+        img[(xx - 1000.0) ** 2 + (yy - 400.0) ** 2 <= 1600.0] = 52
+        img[(xx - 1000.0) ** 2 + (yy - 400.0) ** 2 <= 144.0] = 240
+        # 3. 6-px wide 255 diagonal laser stripe
+        for x in range(100, 600):
+            yc = int(round(500 + 0.4 * (x - 100)))
+            img[yc - 3 : yc + 3, x] = 255
+
+        markers, _ = _detect_markers_and_mask(img)
+        self.assertEqual(len(markers), 1)
+        self.assertAlmostEqual(markers[0][0], 300.0, delta=0.5)
+        self.assertAlmostEqual(markers[0][1], 300.0, delta=0.5)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2") is not None, "opencv-python (cv2) not installed")
+    def test_extract_laser_curves_separates_parallel_stripes(self) -> None:
+        import numpy as np
+        from metrox_linux.scanner import _extract_laser_curves
+
+        h, w = 600, 800
+        img = np.full((h, w), 5, dtype=np.uint8)
+        gt1, gt2 = {}, {}
+        for x in range(150, 351):
+            y1 = 220.0 + 0.2 * (x - 150)
+            y2 = y1 + 14.0
+            gt1[x] = y1
+            gt2[x] = y2
+            for yc in (y1, y2):
+                yi = int(round(yc))
+                for dy in (-2, -1, 0, 1, 2):
+                    y = yi + dy
+                    val = int(round(5 + 180.0 * np.exp(-0.5 * ((y - yc) / 0.65) ** 2)))
+                    img[y, x] = max(int(img[y, x]), val)
+
+        curves = _extract_laser_curves(img)
+        self.assertGreaterEqual(len(curves), 2)
+        # Match one extracted curve closely to gt1 and another distinct curve closely to gt2
+        matched_1 = [c for c in curves if len(c) > 150 and np.median([abs(c[x] - gt1[x]) for x in c if x in gt1]) < 0.3]
+        matched_2 = [c for c in curves if len(c) > 150 and np.median([abs(c[x] - gt2[x]) for x in c if x in gt2]) < 0.3]
+        self.assertGreaterEqual(len(matched_1), 1)
+        self.assertGreaterEqual(len(matched_2), 1)
+        c1, c2 = matched_1[0], matched_2[0]
+        self.assertLess(max(abs(c1[x] - gt1[x]) for x in range(165, 335) if x in c1), 0.30)
+        self.assertLess(max(abs(c2[x] - gt2[x]) for x in range(165, 335) if x in c2), 0.30)
+
 
 if __name__ == "__main__":
     unittest.main()
