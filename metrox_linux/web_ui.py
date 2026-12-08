@@ -259,8 +259,8 @@ class ScannerSession:
         self.high_res = False
         self.rgb_color = True
         self.manual = False
-        self.exposure = 1000
-        self.gain = 5
+        self.exposure = 1400
+        self.gain = 6
         self.scanning = False
         self.fusing = False
         self.captured_frames = 0
@@ -454,37 +454,42 @@ class ScannerSession:
 
         new_exp, new_gain = self.exposure, self.gain
         if self.mode == "laser":
-            sat_ratio = float((ir_left >= 250).mean())
-            non_sat = ir_left[ir_left < 240]
-            level = float(np.percentile(non_sat, 99.8)) if len(non_sat) > 500 else 0.0
-            min_gain, max_gain = (7, 8) if self._use_2mp() else (6, 7)
-            min_exp, max_exp = (1800, 2400) if self._use_2mp() else (1400, 1800)
-            if sat_ratio > 0.035 or level > 235.0:
+            sat_ratio = float((ir_left >= 254).mean())
+            level = float(np.percentile(ir_left, 99.7))
+            if self._use_2mp():
+                min_gain, max_gain = 6, 8
+                min_exp, max_exp = 1600, 2400
+                sat_hi = 0.06
+            else:
+                min_gain, max_gain = 5, 7
+                min_exp, max_exp = 1000, 1800
+                sat_hi = 0.025
+            if sat_ratio > sat_hi:
                 if new_gain > min_gain:
                     new_gain = max(min_gain, new_gain - 1)
                 else:
                     new_exp = max(min_exp, int(new_exp * 0.85))
-            elif level < 130.0 and sat_ratio < 0.02:
+            elif level < 140.0 and sat_ratio < sat_hi * 0.5:
                 if new_exp < max_exp:
                     new_exp = min(max_exp, max(new_exp + 100, int(new_exp * 1.15)))
                 elif new_gain < max_gain:
                     new_gain = min(max_gain, new_gain + 1)
         else:
-            # Exclude dark turntable (<=40) and saturated retroreflective markers (>=245)
-            sat_ratio = float((ir_left >= 245).mean())
-            obj = ir_left[(ir_left > 40) & (ir_left < 245)]
+            # Exclude dark turntable (<=40) and saturated retroreflective markers (>=250)
+            sat_ratio = float((ir_left >= 250).mean())
+            obj = ir_left[(ir_left > 40) & (ir_left < 250)]
             level = float(np.percentile(obj, 90)) if len(obj) > 200 else 0.0
             depth_nz = int((depth_u16 > 0).sum()) if depth_u16 is not None else 0
-            if sat_ratio > 0.08 or level > 195.0:
+            if sat_ratio > 0.04 or level > 195.0:
                 if new_gain > 3:
                     new_gain = max(3, new_gain - 1)
                 else:
                     new_exp = max(600, int(new_exp * 0.85))
-            elif sat_ratio < 0.05 and (level < 110.0 or depth_nz < 10000):
-                if new_exp < 1100:
-                    new_exp = min(1100, max(new_exp + 50, int(new_exp * 1.1)))
-                elif new_gain < 5:
-                    new_gain = min(5, new_gain + 1)
+            elif sat_ratio < 0.02 and (level < 135.0 or depth_nz < 15000):
+                if new_exp < 2400:
+                    new_exp = min(2400, max(new_exp + 150, int(new_exp * 1.15)))
+                elif new_gain < 8:
+                    new_gain = min(8, new_gain + 1)
 
         if new_exp != self.exposure or new_gain != self.gain:
             self.exposure = new_exp
@@ -681,9 +686,9 @@ class ScannerSession:
                                 time.sleep(0.05)
                             self._reset_uvc_format_yuy2()
                         if pending[0] == "laser" and prev_mode != "laser" and not self.manual:
-                            exp_use, gain_use = 1800, 6
+                            exp_use, gain_use = (2000, 7) if new_hr else (1400, 6)
                         elif pending[0] != "laser" and prev_mode == "laser" and not self.manual:
-                            exp_use, gain_use = 1000, 5
+                            exp_use, gain_use = 1400, 6
                         else:
                             exp_use, gain_use = pending[1], pending[2]
                         self._apply_hardware(pending[0], exp_use, gain_use, high_res=new_hr)
