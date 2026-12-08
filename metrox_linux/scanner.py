@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Iterable, Optional
 
@@ -10,6 +11,115 @@ import numpy as np
 from .calibration import RgbCalibration, StereoCalibration, colorize_points_from_rgb
 
 _RECTIFY_CACHE: dict[tuple[int, int, int, int], tuple] = {}
+_FACTORY_RECT_CACHE: dict[tuple, tuple] = {}
+
+
+def _get_factory_rectify_maps(
+    calib: StereoCalibration,
+    in_w: int,
+    in_h: int,
+    out_w: int,
+    out_h: int,
+    r1_r2: Optional[tuple[np.ndarray, np.ndarray]] = None,
+):
+    """Cache fast 16SC2 remap LUTs mapping raw (in_w, in_h) IR -> factory-rectified (out_w, out_h)."""
+    import cv2
+
+    r_tag = id(r1_r2) if r1_r2 is not None else 0
+    key = (id(calib), in_w, in_h, out_w, out_h, r_tag)
+    if key in _FACTORY_RECT_CACHE:
+        return _FACTORY_RECT_CACHE[key]
+
+    sx_in = in_w / float(calib.width)
+    sy_in = in_h / float(calib.height)
+    sx_out = out_w / float(calib.width)
+    sy_out = out_h / float(calib.height)
+
+    def scale_k(k, sx_v, sy_v):
+        m = np.array(k, dtype=np.float64)
+        m[0, 0] *= sx_v
+        m[0, 2] *= sx_v
+        m[1, 1] *= sy_v
+        m[1, 2] *= sy_v
+        return m
+
+    k_l = scale_k(calib.camera_matrix_l, sx_in, sy_in)
+    k_r = scale_k(calib.camera_matrix_r, sx_in, sy_in)
+    d_l = np.array(calib.dist_coeff_l, dtype=np.float64)
+    d_r = np.array(calib.dist_coeff_r, dtype=np.float64)
+
+    if r1_r2 is not None:
+        r1, r2 = r1_r2
+    else:
+        r_mat = np.array(calib.stereo_rotation, dtype=np.float64).reshape(3, 3)
+        t_vec = np.array(calib.stereo_translation, dtype=np.float64).reshape(3, 1)
+        r1, r2, _, _, _, _, _ = cv2.stereoRectify(
+            np.array(calib.camera_matrix_l, dtype=np.float64),
+            d_l,
+            np.array(calib.camera_matrix_r, dtype=np.float64),
+            d_r,
+            (calib.width, calib.height),
+            r_mat,
+            t_vec,
+            flags=0,
+            alpha=0,
+        )
+
+    p_l = np.array(calib.p_l, dtype=np.float64).reshape(3, 4)
+    p_r = np.array(calib.p_r, dtype=np.float64).reshape(3, 4)
+    p_l[0, :] *= sx_out
+    p_l[1, :] *= sy_out
+    p_r[0, :] *= sx_out
+    p_r[1, :] *= sy_out
+
+    m1l, m2l = cv2.initUndistortRectifyMap(k_l, d_l, r1, p_l, (out_w, out_h), cv2.CV_16SC2)
+    m1r, m2r = cv2.initUndistortRectifyMap(k_r, d_r, r2, p_r, (out_w, out_h), cv2.CV_16SC2)
+    res = (m1l, m2l, m1r, m2r)
+    _FACTORY_RECT_CACHE[key] = res
+    return res
+
+
+def rectify_laser_pair(
+    ir_left: np.ndarray,
+    ir_right: np.ndarray,
+    calib: StereoCalibration,
+    out_w: Optional[int] = None,
+    out_h: Optional[int] = None,
+    r1_r2: Optional[tuple[np.ndarray, np.ndarray]] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Software-rectify raw YUY2 stereo IR frames into factory Q-frame geometry."""
+    import cv2
+
+    in_h, in_w = ir_left.shape[:2]
+    tw = int(out_w or in_w)
+    th = int(out_h or in_h)
+    m1l, m2l, m1r, m2r = _get_factory_rectify_maps(calib, in_w, in_h, tw, th, r1_r2=r1_r2)
+    rect_l = cv2.remap(ir_left, m1l, m2l, cv2.INTER_LINEAR)
+    rect_r = cv2.remap(ir_right, m1r, m2r, cv2.INTER_LINEAR)
+    return rect_l, rect_r
+
+
+def classify_laser_bank(img: np.ndarray) -> str:
+    """Classify dominant laser stripe orientation ('\\\\', '/', or '?') using area-downsampled Sobel gradients."""
+    import cv2
+
+    h, w = img.shape[:2]
+    sub = cv2.resize(img, (400, 300), interpolation=cv2.INTER_AREA) if w > 400 else img
+    blur = cv2.GaussianBlur(sub.astype(np.float32), (0, 0), 2.5)
+    hp = sub.astype(np.float32) - blur
+    m = (hp > 8.0) & (sub > 25)
+    if int(m.sum()) < 25:
+        return "?"
+    gx = cv2.Sobel(sub, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(sub, cv2.CV_32F, 0, 1, ksize=3)
+    prod = gx[m] * gy[m]
+    pos = float((prod > 0).mean())
+    neg = float((prod < 0).mean())
+    if pos > neg + 0.12:
+        return "/"
+    if neg > pos + 0.12:
+        return "\\"
+    return "?"
 
 
 def _get_rectify_maps(calib: StereoCalibration, w: int, h: int, rect_h: Optional[int] = None):
@@ -250,14 +360,14 @@ def _detect_markers_and_mask(img: np.ndarray) -> tuple[list[tuple[float, float, 
     # Strict bright markers with intensity-weighted centroids for sub-pixel 3D tracking.
     # Morphological opening strips 1-4px laser lines that intersect markers in IR Right/Left.
     if s >= 1.5:
-        bin_thr = max(55, min(110, int(med_bg + 40)))
-        peak_thr = max(100, min(180, int(med_bg + 85)))
+        bin_thr = max(55, min(110, int(med_bg + 35)))
+        peak_thr = max(85, min(165, int(med_bg + 70)))
         min_dim = max(8, int(4.5 * s))
         max_dim = max(12, int(75 * s))
-        min_area = max(90, int(25 * s * s))
+        min_area = max(60, int(18 * s * s))
         min_fill = 0.45
         asp_lo, asp_hi = 0.30, 3.3
-        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     else:
         bin_thr = 35
         peak_thr = 65
@@ -314,7 +424,7 @@ def _detect_markers_and_mask(img: np.ndarray) -> tuple[list[tuple[float, float, 
     return markers, mask
 
 
-def _match_markers_raw(
+def _match_markers_raw_with_dx(
     ml: list[tuple[float, float, float]],
     mr: list[tuple[float, float, float]],
     calib: StereoCalibration,
@@ -322,8 +432,8 @@ def _match_markers_raw(
     h: int,
     z_min_mm: float = 120.0,
     z_max_mm: float = 550.0,
-) -> np.ndarray:
-    """Match stereo markers 1-to-1 along vertical epipolar lines and triangulate with Q_full."""
+) -> tuple[np.ndarray, float]:
+    """Match stereo markers along vertical epipolar lines and return (Nx3 mm, median xl-xr)."""
     s = w / 800.0
     d_lo, d_hi = _raw_disp_bounds(calib, h, z_min_mm, z_max_mm)
     pairs: list[tuple[int, int, float, float, float, float, float]] = []
@@ -336,7 +446,7 @@ def _match_markers_raw(
                 pairs.append((i, j, xl, yl, dy, dx, ratio))
 
     if len(pairs) < 3:
-        return np.empty((0, 3), dtype=np.float64)
+        return np.empty((0, 3), dtype=np.float64), 0.0
 
     # Primary path: seeded RANSAC fitting disparity plane dy = a*x + b*y + c (planar turntable markers)
     best_in = np.empty(0, dtype=int)
@@ -382,14 +492,31 @@ def _match_markers_raw(
     used_l: set[int] = set()
     used_r: set[int] = set()
     matched_uvd: list[tuple[float, float, float]] = []
+    matched_dxs: list[float] = []
     for _, k in cands:
-        i, j, xl, yl, dy, _, _ = pairs[k]
+        i, j, xl, yl, dy, dx_m, _ = pairs[k]
         if i in used_l or j in used_r:
             continue
         used_l.add(i)
         used_r.add(j)
         matched_uvd.append((xl, yl, dy))
-    return _triangulate_raw_q(matched_uvd, calib, w, h, z_min_mm, z_max_mm)
+        matched_dxs.append(dx_m)
+    pts = _triangulate_raw_q(matched_uvd, calib, w, h, z_min_mm, z_max_mm)
+    dx_bias = float(np.median(matched_dxs)) if len(matched_dxs) >= 3 else 0.0
+    return pts, dx_bias
+
+
+def _match_markers_raw(
+    ml: list[tuple[float, float, float]],
+    mr: list[tuple[float, float, float]],
+    calib: StereoCalibration,
+    w: int,
+    h: int,
+    z_min_mm: float = 120.0,
+    z_max_mm: float = 550.0,
+) -> np.ndarray:
+    """Match stereo markers 1-to-1 along vertical epipolar lines and triangulate with Q_full."""
+    return _match_markers_raw_with_dx(ml, mr, calib, w, h, z_min_mm=z_min_mm, z_max_mm=z_max_mm)[0]
 
 
 def _smooth_curve_points(
@@ -598,24 +725,49 @@ def _match_laser_curves(
     center_3d: Optional[np.ndarray] = None,
     plane_n: Optional[np.ndarray] = None,
     max_radius_mm: float = 125.0,
+    dx_bias: float = 0.0,
 ) -> np.ndarray:
     """Match left/right continuous laser curves with strict 1-to-1 curve locking into Nx3 mm."""
     s = w / 800.0
     min_cols = max(8, int(round(8 * s)))
     d_lo, d_hi = _raw_disp_bounds(calib, h, z_min_mm + 0.1, z_max_mm - 0.1)
     min_overlap = 0.40 if center_3d is not None else 0.45
+    use_dx = abs(float(dx_bias)) >= 1e-3
 
     scored: list[tuple[float, int, int, np.ndarray, float, float]] = []
     for i, cl in enumerate(curves_l):
-        xs_l = set(cl.keys())
+        xs_l = sorted(cl.keys())
         for j, cr in enumerate(curves_r):
-            common_x = sorted(xs_l.intersection(cr.keys()))
-            if len(common_x) < min_cols:
-                continue
-            overlap = len(common_x) / float(min(len(xs_l), len(cr)))
-            if overlap < min_overlap:
-                continue
-            uvd = [(float(x), cl[x], cl[x] - cr[x]) for x in common_x]
+            if not use_dx:
+                common_x = [x for x in xs_l if x in cr]
+                if len(common_x) < min_cols:
+                    continue
+                overlap = len(common_x) / float(min(len(xs_l), len(cr)))
+                if overlap < min_overlap:
+                    continue
+                uvd = [(float(x), cl[x], cl[x] - cr[x]) for x in common_x]
+            else:
+                uvd = []
+                for x in xs_l:
+                    xr = float(x) - float(dx_bias)
+                    x0 = math.floor(xr)
+                    yr0 = cr.get(x0)
+                    if yr0 is None:
+                        continue
+                    frac = xr - x0
+                    if abs(frac) < 1e-6:
+                        yr = yr0
+                    else:
+                        yr1 = cr.get(x0 + 1)
+                        if yr1 is None:
+                            continue
+                        yr = (1.0 - frac) * yr0 + frac * yr1
+                    uvd.append((float(x), cl[x], cl[x] - yr))
+                if len(uvd) < min_cols:
+                    continue
+                overlap = len(uvd) / float(min(len(xs_l), len(cr)))
+                if overlap < min_overlap:
+                    continue
             ds = np.array([p[2] for p in uvd], dtype=np.float64)
             valid_d = (ds >= d_lo) & (ds <= d_hi)
             if int(valid_d.sum()) < min_cols:
@@ -1071,6 +1223,8 @@ class IncrementalFuser:
         self.last_fitness: float = 0.0
         self.last_rmse: float = 0.0
         self.last_markers_count: int = 0
+        self._epipolar_dx: Optional[float] = None
+        self.laser_bank_counts: dict[str, int] = {"\\": 0, "/": 0, "?": 0}
 
     def _update_tracking(
         self, accepted: bool, recovered: bool, fitness: float, rmse: float, n_markers: int = 0
@@ -1129,9 +1283,12 @@ class IncrementalFuser:
         import open3d as o3d
 
         h, w = a.shape[:2]
+        s = w / 800.0
         ml, mask_l = _detect_markers_and_mask(a)
         mr, mask_r = _detect_markers_and_mask(b)
-        markers_3d = _match_markers_raw(ml, mr, self.calib, w, h, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm)
+        markers_3d, dx_cur = _match_markers_raw_with_dx(ml, mr, self.calib, w, h, z_min_mm=self.z_min_mm, z_max_mm=self.z_max_mm)
+        if len(markers_3d) >= 4 and abs(dx_cur) <= 3.0 * s:
+            self._epipolar_dx = dx_cur if self._epipolar_dx is None else (0.85 * self._epipolar_dx + 0.15 * dx_cur)
 
         relocalized = False
         # Rigid pose via 3D marker tracking (never silently reuse stale pose when markers fail)
@@ -1284,9 +1441,12 @@ class IncrementalFuser:
             return idx, len(pcd_ds.points), float(fitness), float(rmse), True
 
         flood_lit = (float(np.percentile(a, 75)) > 25.0) or (float((a >= 254).mean()) > 0.035)
+        bl = classify_laser_bank(a)
+        br = classify_laser_bank(b)
+        bank_mismatch = bl in ("\\", "/") and br in ("\\", "/") and bl != br
         local_xyz = np.empty((0, 3), dtype=np.float64)
         local_cols: Optional[np.ndarray] = None
-        if not flood_lit:
+        if not flood_lit and not bank_mismatch:
             c_cam = n_cam = None
             if self._plane_c is not None and self._plane_n is not None:
                 t_inv = np.linalg.inv(t_use)
@@ -1305,6 +1465,7 @@ class IncrementalFuser:
                 center_3d=c_cam,
                 plane_n=n_cam,
                 max_radius_mm=self._workspace_radius,
+                dx_bias=self._epipolar_dx or 0.0,
             )
 
         self.prev_transform = t_use
@@ -1327,6 +1488,7 @@ class IncrementalFuser:
                 pcd_ds.transform(t_use)
                 self.global_pcd += pcd_ds
                 self.accepted_count += 1
+                self.laser_bank_counts[bl] = self.laser_bank_counts.get(bl, 0) + 1
                 if self.accepted_count % 15 == 0:
                     self.global_pcd = self.global_pcd.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
                 self._update_tracking(True, was_reloc, float(fitness), float(rmse), len(markers_3d))
@@ -1967,7 +2129,7 @@ class IncrementalFuser:
                 if len(pcd.points) >= 10:
                     # 2-pass quadratic MLS projection with full-radius k_mls=90 neighborhood and quad damping
                     if len(pcd.points) >= 100:
-                        mls_r = 2.2 if is_sparse else (1.5 if self.voxel_size <= 0.15 else 2.0)
+                        mls_r = 2.2 if is_sparse else (1.0 if self.voxel_size <= 0.15 else 1.4)
                         mls_sig2 = 2.0 * (0.5 * mls_r) ** 2
                         mls_pts = np.asarray(pcd.points, dtype=np.float64).copy()
                         reg_mat = np.diag([1e-2, 1e-2, 1e-2, 1e-4, 1e-4, 1e-4])
