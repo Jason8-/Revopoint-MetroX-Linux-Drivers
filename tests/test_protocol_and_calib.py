@@ -754,6 +754,26 @@ class MarkerAlignmentTests(unittest.TestCase):
         self.assertLess(max(abs(c1[x] - gt1[x]) for x in range(165, 335) if x in c1), 0.30)
         self.assertLess(max(abs(c2[x] - gt2[x]) for x in range(165, 335) if x in c2), 0.30)
 
+        # Verify steep diagonal stripe (slope=0.6) with a masked gap links cleanly and stays accurate
+        img_d = np.full((h, w), 5, dtype=np.uint8)
+        gt_d = {}
+        for x in range(120, 420):
+            yc = 140.0 + 0.6 * (x - 120)
+            gt_d[x] = yc
+            yi = int(round(yc))
+            for dy in (-2, -1, 0, 1, 2):
+                y = yi + dy
+                if 0 <= y < h:
+                    img_d[y, x] = int(round(5 + 190.0 * np.exp(-0.5 * ((y - yc) / 0.65) ** 2)))
+        mask_d = np.zeros((h, w), dtype=np.uint8)
+        mask_d[:, 240:243] = 255  # 3px masked marker gap
+        curves_d = _extract_laser_curves(img_d, exclude_mask=mask_d)
+        self.assertEqual(len(curves_d), 1)
+        cd = curves_d[0]
+        self.assertGreater(len(cd), 260)
+        self.assertFalse(any(240 <= x <= 242 for x in cd))
+        self.assertLess(max(abs(cd[x] - gt_d[x]) for x in range(135, 405) if x in cd and abs(x - 241) >= 3), 0.30)
+
     def test_bluetooth_turntable_commands_and_adaptive_speed(self) -> None:
         from unittest.mock import MagicMock
         from metrox_linux.bluetooth import (

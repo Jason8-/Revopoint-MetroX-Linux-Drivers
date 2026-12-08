@@ -534,6 +534,8 @@ class ScannerSession:
         self.latest_jpeg: Optional[bytes] = None
         self._jpeg_cond = threading.Condition()
         self._jpeg_seq = 0
+        self._last_preview_ts: float = 0.0
+        self._last_preview_bank: str = ""
         self.latest_rgb_bgr: Optional[np.ndarray] = None
         self._live_preview: tuple[list, list] = ([], [])
         self._pause_rgb = False
@@ -927,8 +929,8 @@ class ScannerSession:
                     self.tt_tilt = next_tilt
                     self._tt_last_tilt_ts = now
             elif (now - self._tt_last_tilt_ts) >= 12.0:
-                self._tt_tilt_idx = (self._tt_tilt_idx + 1) % 4
-                self._tt_tilt_target = (0.0, 6.0, 0.0, -5.0)[self._tt_tilt_idx]
+                self._tt_tilt_idx = (self._tt_tilt_idx + 1) % 3
+                self._tt_tilt_target = (0.0, 6.0, -5.0)[self._tt_tilt_idx]
                 self._tt_last_tilt_ts = now
 
     def _apply_hardware(self, mode: str, exposure: int, gain: int, high_res: Optional[bool] = None) -> None:
@@ -1055,6 +1057,7 @@ class ScannerSession:
 
     def _scan_worker(self) -> None:
         last_t = time.monotonic()
+        last_prev_t = 0.0
         while self.scanning and not self._stop_flag:
             frame = None
             with self.lock:
@@ -1096,7 +1099,7 @@ class ScannerSession:
                 self.captured_frames = self._fuser.frame_count
                 self.accepted_frames = self._fuser.accepted_count
                 self.last_points = len(self._fuser.global_pcd.points)
-                if self.last_points > 0:
+                if self.last_points > 0 and (not self._live_preview[0] or (now_w - last_prev_t) >= 0.6):
                     pts_np = np.asarray(self._fuser.global_pcd.points)
                     step = max(1, len(pts_np) // 12000)
                     sub_p = pts_np[::step]
@@ -1106,6 +1109,7 @@ class ScannerSession:
                         cols_np = (np.asarray(self._fuser.global_pcd.colors)[::step] * 255.0).clip(0, 255).astype(np.uint8)
                         cols_hex = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in cols_np.tolist()]
                     self._live_preview = (sub_p.tolist(), cols_hex)
+                    last_prev_t = now_w
                 self.last_message = (
                     f"Scanning ({self.mode}): {self.accepted_frames}/{self.captured_frames} frames, "
                     f"{self.last_points} pts"
@@ -1174,7 +1178,8 @@ class ScannerSession:
         if not self._turntable.connected and not self._tt_user_disconnected:
             self._turntable.auto_connect_saved(timeout_s=6.0)
         if self._turntable.connected and not self.tt_manual:
-            init_s = compute_adaptive_speed(self.scan_fps if self.scan_fps > 0.2 else self.fps, self.mode, self.high_res)
+            init_fps = self.scan_fps if self.scan_fps > 0.2 else (0.0 if self.mode == "laser" else self.fps)
+            init_s = compute_adaptive_speed(init_fps, self.mode, self.high_res)
             self._turntable.set_rotation_speed(init_s)
             self._turntable.start_rotation(3600.0)
             self.tt_speed = init_s
@@ -1243,7 +1248,7 @@ class ScannerSession:
                         p_depth = 10 if self._use_2mp() else 9
                         s_iters = 3
                         mesh = build_poisson_mesh(
-                            pcd, depth=p_depth, density_quantile=0.003, max_dist_mm=3.5, smooth_iters=s_iters
+                            pcd, depth=p_depth, density_quantile=0.002, max_dist_mm=5.5, smooth_iters=s_iters
                         )
                     else:
                         mesh = build_poisson_mesh(pcd, depth=9)
@@ -1495,29 +1500,39 @@ class ScannerSession:
 
                 self._preview_tick += 1
 
-                # Build side-by-side preview scaled to 800x600 per pane
-                l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
-                if self.mode == "laser":
-                    r_pane = cv2.cvtColor(ir_right, cv2.COLOR_GRAY2BGR)
-                    l_label = f"IR Left [{bank}]" if bank else "IR Left"
-                    r_label = "IR Right (Stereo Laser)"
-                else:
-                    d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
-                    r_pane = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
-                    l_label = "IR Left"
-                    r_label = "Onboard Depth"
-                if sw != 800:
-                    l_bgr = cv2.resize(l_bgr, (800, 600))
-                    r_pane = cv2.resize(r_pane, (800, 600))
-                cv2.putText(l_bgr, l_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
-                cv2.putText(r_pane, r_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
-                preview = np.hstack((l_bgr, r_pane))
-                ok_j, jpg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
-                if ok_j:
-                    with self._jpeg_cond:
-                        self.latest_jpeg = jpg.tobytes()
-                        self._jpeg_seq += 1
-                        self._jpeg_cond.notify_all()
+                need_preview = (
+                    (not self.scanning)
+                    or (self.mode != "laser")
+                    or (self.latest_jpeg is None)
+                    or ((now_f - self._last_preview_ts) >= 0.065)
+                    or ((now_f - self._last_preview_ts) >= 0.045 and bank in ("\\", "/") and bank != self._last_preview_bank)
+                )
+                if need_preview:
+                    # Build side-by-side preview scaled to 800x600 per pane
+                    l_bgr = cv2.cvtColor(ir_left, cv2.COLOR_GRAY2BGR)
+                    if self.mode == "laser":
+                        r_pane = cv2.cvtColor(ir_right, cv2.COLOR_GRAY2BGR)
+                        l_label = f"IR Left [{bank}]" if bank else "IR Left"
+                        r_label = "IR Right (Stereo Laser)"
+                    else:
+                        d_u8 = (depth_u16.astype(np.float32) * (255.0 / max(float(depth_u16.max()), 1.0))).clip(0, 255).astype(np.uint8)
+                        r_pane = cv2.applyColorMap(d_u8, cv2.COLORMAP_TURBO)
+                        l_label = "IR Left"
+                        r_label = "Onboard Depth"
+                    if sw != 800:
+                        l_bgr = cv2.resize(l_bgr, (800, 600))
+                        r_pane = cv2.resize(r_pane, (800, 600))
+                    cv2.putText(l_bgr, l_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
+                    cv2.putText(r_pane, r_label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 220, 255), 2)
+                    preview = np.hstack((l_bgr, r_pane))
+                    ok_j, jpg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    if ok_j:
+                        self._last_preview_ts = now_f
+                        self._last_preview_bank = bank
+                        with self._jpeg_cond:
+                            self.latest_jpeg = jpg.tobytes()
+                            self._jpeg_seq += 1
+                            self._jpeg_cond.notify_all()
             except Exception:
                 time.sleep(0.05)
                 continue
