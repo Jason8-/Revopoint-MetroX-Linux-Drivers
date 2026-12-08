@@ -182,9 +182,31 @@ function draw3D() {
     proj[i] = [W * 0.5 + x1 * scale, H * 0.5 - y2 * scale, z2, liveCols[i] || '#58a6ff'];
   }
   proj.sort((a, b) => a[2] - b[2]);
+  let zMin = Infinity, zMax = -Infinity;
   for (let i = 0; i < proj.length; i++) {
-    ctx3.fillStyle = proj[i][3];
-    ctx3.fillRect(proj[i][0], proj[i][1], 2.5, 2.5);
+    if (proj[i][2] < zMin) zMin = proj[i][2];
+    if (proj[i][2] > zMax) zMax = proj[i][2];
+  }
+  const zSpan = Math.max(1e-3, zMax - zMin);
+  for (let i = 0; i < proj.length; i++) {
+    const t = (proj[i][2] - zMin) / zSpan;
+    let col = proj[i][3];
+    if (!col || col === '#58a6ff') {
+      const r = Math.round(56 + 190 * t);
+      const g = Math.round(189 + 66 * t);
+      const b = 255;
+      col = `rgb(${r},${g},${b})`;
+    } else if (col[0] === '#' && col.length === 7) {
+      let r = parseInt(col.slice(1, 3), 16), g = parseInt(col.slice(3, 5), 16), b = parseInt(col.slice(5, 7), 16);
+      if (r + g + b < 240) {
+        r = Math.min(255, Math.round(r + 80 + 140 * t));
+        g = Math.min(255, Math.round(g + 160 + 80 * t));
+        b = Math.min(255, Math.round(b + 210));
+        col = `rgb(${r},${g},${b})`;
+      }
+    }
+    ctx3.fillStyle = col;
+    ctx3.fillRect(proj[i][0], proj[i][1], 3, 3);
   }
   ctx3.fillStyle = '#8b949e'; ctx3.font = '12px monospace';
   ctx3.fillText(`Preview: ${livePts.length} pts`, 12, 22);
