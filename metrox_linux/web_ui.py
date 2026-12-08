@@ -79,6 +79,8 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
     <div class="card">
       <img src="/stream.mjpg" alt="Live MetroX Stereo/Depth Preview">
+      <label style="margin-top:12px">Live 3D Scan Preview (drag to orbit, scroll to zoom)</label>
+      <canvas id="preview3d" width="900" height="420" style="width:100%;height:340px;border-radius:8px;border:1px solid #30363d;background:#0d1117;display:block;cursor:grab"></canvas>
     </div>
   </div>
 <script>
@@ -138,6 +140,65 @@ async function refreshHistory() {
   } catch (e) {}
 }
 let wasFusing = false;
+let yaw = 0.4, pitch = 0.3, zoom = 1.0, drag = false, lx = 0, ly = 0;
+let livePts = [], liveCols = [];
+const cv3 = document.getElementById('preview3d');
+const ctx3 = cv3.getContext('2d');
+cv3.addEventListener('mousedown', e => { drag = true; lx = e.clientX; ly = e.clientY; cv3.style.cursor = 'grabbing'; });
+window.addEventListener('mouseup', () => { drag = false; cv3.style.cursor = 'grab'; });
+window.addEventListener('mousemove', e => {
+  if (!drag) return;
+  yaw += (e.clientX - lx) * 0.01;
+  pitch = Math.max(-1.4, Math.min(1.4, pitch + (e.clientY - ly) * 0.01));
+  lx = e.clientX; ly = e.clientY;
+  draw3D();
+});
+cv3.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(0.3, Math.min(4.0, zoom * (e.deltaY > 0 ? 0.9 : 1.1))); draw3D(); });
+
+function draw3D() {
+  const W = cv3.width, H = cv3.height;
+  ctx3.fillStyle = '#0d1117';
+  ctx3.fillRect(0, 0, W, H);
+  if (!livePts.length) {
+    ctx3.fillStyle = '#8b949e'; ctx3.font = '14px system-ui';
+    ctx3.fillText('Start a scan to preview the live 3D point cloud...', 20, 32);
+    return;
+  }
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  let maxR = 1;
+  for (let i = 0; i < livePts.length; i++) {
+    const p = livePts[i];
+    const r = Math.abs(p[0]) + Math.abs(p[1]) + Math.abs(p[2]);
+    if (r > maxR) maxR = r;
+  }
+  const scale = (Math.min(W, H) * 0.72 * zoom) / maxR;
+  const proj = new Array(livePts.length);
+  for (let i = 0; i < livePts.length; i++) {
+    const [x, y, z] = livePts[i];
+    const x1 = x * cy - z * sy;
+    const z1 = x * sy + z * cy;
+    const y2 = y * cp - z1 * sp;
+    const z2 = y * sp + z1 * cp;
+    proj[i] = [W * 0.5 + x1 * scale, H * 0.5 - y2 * scale, z2, liveCols[i] || '#58a6ff'];
+  }
+  proj.sort((a, b) => a[2] - b[2]);
+  for (let i = 0; i < proj.length; i++) {
+    ctx3.fillStyle = proj[i][3];
+    ctx3.fillRect(proj[i][0], proj[i][1], 2.5, 2.5);
+  }
+  ctx3.fillStyle = '#8b949e'; ctx3.font = '12px monospace';
+  ctx3.fillText(`Preview: ${livePts.length} pts`, 12, 22);
+}
+
+async function refreshPreview3D() {
+  try {
+    const d = await (await fetch('/api/preview3d')).json();
+    livePts = d.pts || []; liveCols = d.cols || [];
+    draw3D();
+  } catch (e) {}
+}
+draw3D();
+
 setInterval(async () => {
   try {
     const s = await (await fetch('/api/status')).json();
@@ -151,7 +212,8 @@ setInterval(async () => {
       elGain.value = s.gain;
       elGainVal.textContent = s.gain;
     }
-    if (wasFusing && !s.fusing) refreshHistory();
+    if (s.scanning) refreshPreview3D();
+    if (wasFusing && !s.fusing) { refreshHistory(); refreshPreview3D(); }
     wasFusing = !!s.fusing;
     elStatus.textContent = JSON.stringify(s, null, 2);
   } catch (e) {}
@@ -186,6 +248,7 @@ class ScannerSession:
         self.last_tris = 0
         self.latest_jpeg: Optional[bytes] = None
         self.latest_rgb_bgr: Optional[np.ndarray] = None
+        self._live_preview: tuple[list, list] = ([], [])
         self._pause_rgb = False
         self._laser_warmup = False
         self._stop_flag = False
@@ -194,6 +257,7 @@ class ScannerSession:
         self._latest_scan_frame: Optional[tuple] = None
         self._fuser: Optional[IncrementalFuser] = None
         self._scan_thread: Optional[threading.Thread] = None
+        self._capture_thread: Optional[threading.Thread] = None
         self._current_scan_id: Optional[str] = None
         self._last_auto_ts = 0.0
         self._depth_dev: Optional[str] = None
@@ -302,13 +366,16 @@ class ScannerSession:
         self._apply_hardware(self.mode, self.exposure, self.gain, self.high_res)
         self._open_cap()
 
-        threading.Thread(target=self._capture_loop, daemon=True).start()
+        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self._capture_thread.start()
         if self._rgb_dev:
             threading.Thread(target=self._rgb_loop, daemon=True).start()
 
     def stop(self) -> None:
         self._stop_flag = True
         was_2mp = self._use_2mp()
+        if self._capture_thread is not None and self._capture_thread.is_alive():
+            self._capture_thread.join(timeout=2.0)
         if self._cap is not None:
             self._cap.release()
             self._cap = None
@@ -442,6 +509,16 @@ class ScannerSession:
             self.captured_frames = self._fuser.frame_count
             self.accepted_frames = self._fuser.accepted_count
             self.last_points = len(self._fuser.global_pcd.points)
+            if self.last_points > 0:
+                pts_np = np.asarray(self._fuser.global_pcd.points)
+                step = max(1, len(pts_np) // 3500)
+                sub_p = pts_np[::step]
+                sub_p = np.round(sub_p - sub_p.mean(axis=0), 1)
+                cols_hex: list[str] = []
+                if self._fuser.global_pcd.has_colors():
+                    cols_np = (np.asarray(self._fuser.global_pcd.colors)[::step] * 255.0).clip(0, 255).astype(np.uint8)
+                    cols_hex = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in cols_np.tolist()]
+                self._live_preview = (sub_p.tolist(), cols_hex)
             self.last_message = (
                 f"Scanning ({self.mode}): {self.accepted_frames}/{self.captured_frames} frames, "
                 f"{self.last_points} pts"
@@ -482,6 +559,7 @@ class ScannerSession:
             self.accepted_frames = 0
             self.last_points = 0
             self.last_tris = 0
+            self._live_preview = ([], [])
             self.scanning = True
             if self.mode == "laser" and self._dev is not None:
                 self._dev.shell(preisp_cmd(0xB01, 1))
@@ -675,6 +753,13 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     "last_tris": session.last_tris,
                     "message": session.last_message,
                 }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+            elif self.path == "/api/preview3d":
+                pts_l, cols_l = session._live_preview
+                data = json.dumps({"pts": pts_l, "cols": cols_l}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
