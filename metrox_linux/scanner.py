@@ -1228,8 +1228,9 @@ class IncrementalFuser:
         step_trans = float(np.linalg.norm(p_new - p_prev))
         cos_ang = float(np.clip((np.trace(delta[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
         step_deg = float(np.degrees(np.arccos(cos_ang)))
-        max_step_trans = 40.0 if marker_locked else min(35.0, 12.0 + 3.0 * self._ff_missed_streak)
-        max_step_deg = 45.0 if marker_locked else min(35.0, 12.0 + 4.0 * self._ff_missed_streak)
+        dt_since_acc = max(0.1, now - self._ff_last_ts)
+        max_step_trans = 45.0 if marker_locked else min(45.0, max(18.0, 25.0 * dt_since_acc + 3.0 * self._ff_missed_streak))
+        max_step_deg = 50.0 if marker_locked else min(50.0, max(20.0, 28.0 * dt_since_acc + 4.0 * self._ff_missed_streak))
         min_fit_req = max(0.45, self.min_fitness) if (not marker_locked and self._ff_missed_streak >= 2) else self.min_fitness
         max_rmse_req = 1.0 if (not marker_locked and self._ff_missed_streak >= 2) else 1.2
         axis_ok = True
@@ -1609,8 +1610,9 @@ class IncrementalFuser:
                 dst, t_dst = self.keyframes[i + 1]
                 init_rel = np.linalg.inv(t_dst) @ t_src
                 reg = reg_mod.registration_icp(src, dst, 3.0, init_rel, p2pl, icp_crit)
-                info = reg_mod.get_information_matrix_from_point_clouds(src, dst, 3.0, reg.transformation)
-                pg.edges.append(reg_mod.PoseGraphEdge(i, i + 1, reg.transformation, info, uncertain=False))
+                t_edge = reg.transformation if reg.fitness >= 0.35 else init_rel
+                info = reg_mod.get_information_matrix_from_point_clouds(src, dst, 3.0, t_edge)
+                pg.edges.append(reg_mod.PoseGraphEdge(i, i + 1, t_edge, info, uncertain=(reg.fitness < 0.35)))
 
             # Loop-closure edges across overlapping views (including 360-deg wrap-around)
             for i in range(n_kf):
@@ -1646,16 +1648,13 @@ class IncrementalFuser:
                 p_kf = o3d.geometry.PointCloud(kf_pcd)
                 p_kf.transform(pg.nodes[i].pose)
                 fused += p_kf
-            self.global_pcd = fused.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
+            fused_ds = fused.voxel_down_sample(voxel_size=self.voxel_size * 0.75)
+            if len(fused_ds.points) >= int(0.5 * len(self.global_pcd.points)):
+                self.global_pcd = fused_ds
 
         pcd = self.global_pcd
         if len(pcd.points) > 50:
             pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
-            if self.rgb_calib is None and pcd.has_colors():
-                cols = np.asarray(pcd.colors)
-                non_marker = np.nonzero(cols.mean(axis=1) < 0.82)[0]
-                if len(non_marker) > 100:
-                    pcd = pcd.select_by_index(non_marker)
             labels = np.array(pcd.cluster_dbscan(eps=4.0, min_points=20))
             valid_labels = labels[labels >= 0]
             if len(valid_labels) > 0:
