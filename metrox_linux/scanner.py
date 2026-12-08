@@ -296,7 +296,7 @@ def _raw_disp_bounds(calib: StereoCalibration, h: int, z_min_mm: float, z_max_mm
 
 
 def _triangulate_raw_q(
-    pts_uv_disp: list[tuple[float, float, float]],
+    pts_uv_disp: list[tuple[float, float, float]] | np.ndarray,
     calib: StereoCalibration,
     w: int,
     h: int,
@@ -304,7 +304,7 @@ def _triangulate_raw_q(
     z_max_mm: float,
 ) -> np.ndarray:
     """Triangulate hardware-rectified [(u, v, disp), ...] at (w, h) using full-res Q matrix into Nx3 mm."""
-    if not pts_uv_disp:
+    if pts_uv_disp is None or len(pts_uv_disp) == 0:
         return np.empty((0, 3), dtype=np.float64)
     q_full = np.array(calib.q_matrix, dtype=np.float64).reshape(4, 4)
     sx = calib.width / float(w)
@@ -522,23 +522,37 @@ def _match_markers_raw(
 def _smooth_curve_points(
     xs_s: np.ndarray, ys_s: np.ndarray, min_span: int, s: float
 ) -> Optional[dict[int, float]]:
-    """Apply 5-tap median spike rejection and Gaussian smoothing to one curve."""
+    """Apply vectorized 5-tap median spike rejection and banded O(N) Gaussian smoothing to one curve."""
     n_pts = len(xs_s)
     if n_pts < min_span:
         return None
-    meds = np.empty(n_pts, dtype=np.float64)
-    for idx_i in range(n_pts):
-        meds[idx_i] = np.median(ys_s[max(0, idx_i - 2) : min(n_pts, idx_i + 3)])
+    pad_y = np.pad(ys_s, 2, mode="edge")
+    win5 = np.lib.stride_tricks.sliding_window_view(pad_y, 5)
+    meds = np.median(win5, axis=1)
     keep_m = np.abs(ys_s - meds) <= 1.5 * s
     if int(keep_m.sum()) < min_span:
         return None
-    kx = xs_s[keep_m].astype(np.float64)
+    kx = xs_s[keep_m]
     ky = ys_s[keep_m]
-    dx = kx[:, None] - kx[None, :]
-    near = np.abs(dx) <= 3.0 * s
-    w_g = np.where(near, np.exp(-0.5 * (dx / (1.5 * s)) ** 2), 0.0)
-    ky_smooth = (w_g @ ky) / np.maximum(w_g.sum(axis=1), 1e-12)
-    return dict(zip(xs_s[keep_m].tolist(), ky_smooth.tolist()))
+    rad = int(math.ceil(3.0 * s))
+    inv_2sig2 = 0.5 / ((1.5 * s) ** 2)
+    n_k = len(kx)
+    num = ky.copy()
+    den = np.ones(n_k, dtype=np.float64)
+    for d in range(1, rad + 1):
+        if d >= n_k:
+            break
+        dx_r = (kx[d:] - kx[:-d]).astype(np.float64)
+        ok = dx_r <= 3.0 * s
+        if not ok.any():
+            break
+        w = np.where(ok, np.exp(-(dx_r * dx_r) * inv_2sig2), 0.0)
+        num[:-d] += w * ky[d:]
+        den[:-d] += w
+        num[d:] += w * ky[:-d]
+        den[d:] += w
+    ky_smooth = num / np.maximum(den, 1e-12)
+    return dict(zip(kx.tolist(), ky_smooth.tolist()))
 
 
 def _link_peaks_into_curves(
@@ -560,8 +574,7 @@ def _link_peaks_into_curves(
     # Each active curve: [last_x, last_y, dict[x -> (ysub, val)]]
     active: list[list] = []
     finished: list[dict[int, tuple[float, float]]] = []
-    max_dx = max(2, int(round(3 * s)))
-    max_dy = max(2.0, 2.5 * s)
+    max_dx = max(3, int(round(4 * s)))
 
     i = 0
     n = len(xs_l)
@@ -584,12 +597,14 @@ def _link_peaks_into_curves(
         for k in range(i, j):
             py, pv = ys_l[k], vs_l[k]
             best_ci = -1
-            best_d = max_dy + 1.0
+            best_d = 1e9
             for ci, c in enumerate(active):
                 if ci in used_curves:
                     continue
+                gap_x = max(1, cx - c[0])
+                allow_dy = min(6.0 * s, max(2.5 * s, 2.0 * gap_x * s))
                 dy = abs(py - c[1])
-                if dy <= max_dy and dy < best_d:
+                if dy <= allow_dy and dy < best_d:
                     best_d = dy
                     best_ci = ci
             if best_ci >= 0:
@@ -637,81 +652,52 @@ def _extract_laser_curves(
     k_link = max(5, int(round(9 * s)) | 1)
     min_span = max(4, int(round(4 * s)))
     half_w = max(2, int(round(2 * s)))
+    if h <= 2 * pad or w < min_span:
+        return []
 
-    # 4-tap vertical median background ignores laser peak and adjacent ISP 0-trench pixels
-    bg = np.zeros((h, w), dtype=np.float32)
-    both_bg = np.zeros((h, w), dtype=np.float32)
-    v0 = img[: h - 2 * pad].astype(np.float32)
-    v1 = img[1 : h - 2 * pad + 1].astype(np.float32)
-    v2 = img[2 * pad - 1 : h - 1].astype(np.float32)
-    v3 = img[2 * pad :].astype(np.float32)
+    # 4-tap vertical median background in int16 (2*f) ignores laser peak and ISP 0-trench flanks
+    v0 = img[: h - 2 * pad].astype(np.int16)
+    v1 = img[1 : h - 2 * pad + 1].astype(np.int16)
+    v2 = img[2 * pad - 1 : h - 1].astype(np.int16)
+    v3 = img[2 * pad :].astype(np.int16)
     vmin = np.minimum(np.minimum(v0, v1), np.minimum(v2, v3))
     vmax = np.maximum(np.maximum(v0, v1), np.maximum(v2, v3))
-    bg[pad : h - pad] = (v0 + v1 + v2 + v3 - vmin - vmax) * 0.5
-    # Two-sided floor prevents intensity step edges from masquerading as laser ridges
-    both_bg[pad : h - pad] = np.maximum(np.minimum(v0, v1), np.minimum(v2, v3))
-    img_f = img.astype(np.float32)
-    f = np.maximum(img_f - bg, 0.0)
+    mid_img = img[pad : h - pad].astype(np.int16)
+    both_bg_mid = np.maximum(np.minimum(v0, v1), np.minimum(v2, v3))
+
+    f2 = np.zeros((h, w), dtype=np.int16)
+    f2[pad : h - pad] = np.maximum((mid_img << 1) - (v0 + v1 + v2 + v3 - vmin - vmax), 0)
     if exclude_mask is not None:
-        f = np.where(exclude_mask > 0, 0.0, f)
+        f2[exclude_mask > 0] = 0
 
-    loc_max = cv2.dilate(f, np.ones((k_nms, 1), np.uint8))
-    is_peak = (f >= float(thresh)) & ((img_f - both_bg) >= 5.0) & (img >= min_raw) & (f == loc_max)
-    is_peak[1:, :] &= ~(is_peak[:-1, :] & (f[1:, :] == f[:-1, :]))
-    is_peak[:pad, :] = False
-    is_peak[-pad:, :] = False
+    loc_max = cv2.dilate(f2, np.ones((k_nms, 1), np.uint8))
+    thr2 = int(round(2.0 * thresh))
+    is_peak = np.zeros((h, w), dtype=bool)
+    f2_mid = f2[pad : h - pad]
+    is_peak[pad : h - pad] = (
+        (f2_mid >= thr2)
+        & ((mid_img - both_bg_mid) >= 5)
+        & (img[pad : h - pad] >= min_raw)
+        & (f2_mid == loc_max[pad : h - pad])
+    )
+    is_peak[1:, :] &= ~(is_peak[:-1, :] & (f2[1:, :] == f2[:-1, :]))
 
-    dil = cv2.dilate(is_peak.astype(np.uint8), np.ones((k_link, k_link), np.uint8))
-    nc, lab_c, stats_c, _ = cv2.connectedComponentsWithStats(dil, connectivity=8)
-
-    curves: list[dict[int, float]] = []
-    if nc <= 1:
-        return curves
-
-    bw_c = stats_c[1:, cv2.CC_STAT_WIDTH]
-    valid_cids = (np.nonzero(bw_c >= min_span)[0] + 1).tolist()
-    if not valid_cids:
-        return curves
-
-    # Vectorized zero-flank-bounded sub-pixel centroiding for all peak pixels in one pass
     all_ys, all_xs = np.nonzero(is_peak)
-    if len(all_xs) == 0:
-        return curves
-    all_cids = lab_c[all_ys, all_xs]
-    all_vals = f[all_ys, all_xs]
+    if len(all_xs) < min_span:
+        return []
+    all_vals = f2[all_ys, all_xs].astype(np.float32) * 0.5
     offs = np.arange(-half_w, half_w + 1, dtype=np.int32)
     wy = np.clip(all_ys[:, None] + offs[None, :], 0, h - 1)
     w_img = img[wy, all_xs[:, None]]
-    w_f = f[wy, all_xs[:, None]]
+    w_f = f2[wy, all_xs[:, None]].astype(np.float32) * 0.5
     ok_win = (w_img > 0) & (w_f > 0.15 * all_vals[:, None])
-    # Propagate validity outward from center index half_w so 0-flanks terminate the window
     up_ok = np.cumprod(ok_win[:, half_w::-1], axis=1)[:, ::-1]
     dn_ok = np.cumprod(ok_win[:, half_w:], axis=1)
     mask_win = np.concatenate((up_ok[:, :-1], dn_ok), axis=1).astype(np.float32)
     wt_win = w_f * mask_win
     wsum_win = np.maximum(wt_win.sum(axis=1), 1e-6)
     all_ysub = (wt_win * wy.astype(np.float32)).sum(axis=1) / wsum_win
-
-    for cid in valid_cids:
-        sel = all_cids == cid
-        if int(sel.sum()) < min_span:
-            continue
-        xs_c = all_xs[sel]
-        vals_c = all_vals[sel]
-        ysub_c = all_ysub[sel]
-        # Keep highest-response peak per column x
-        order = np.argsort(vals_c)
-        xs_ord = xs_c[order]
-        ys_ord = ysub_c[order]
-        col_map = dict(zip(xs_ord.tolist(), ys_ord.tolist()))
-        if len(col_map) < min_span:
-            continue
-        xs_s = np.array(sorted(col_map.keys()), dtype=np.int32)
-        ys_s = np.array([col_map[int(x)] for x in xs_s], dtype=np.float64)
-        sm = _smooth_curve_points(xs_s, ys_s, min_span, s)
-        if sm is not None:
-            curves.append(sm)
-    return curves
+    return _link_peaks_into_curves(all_xs, all_ysub, all_vals, k_link, min_span, s)
 
 
 def _match_laser_curves(
@@ -730,54 +716,77 @@ def _match_laser_curves(
     """Match left/right continuous laser curves with strict 1-to-1 curve locking into Nx3 mm."""
     s = w / 800.0
     min_cols = max(8, int(round(8 * s)))
+    if not curves_l or not curves_r:
+        return np.empty((0, 3), dtype=np.float64)
     d_lo, d_hi = _raw_disp_bounds(calib, h, z_min_mm + 0.1, z_max_mm - 0.1)
     min_overlap = 0.40 if center_3d is not None else 0.45
-    use_dx = abs(float(dx_bias)) >= 1e-3
 
-    scored: list[tuple[float, int, int, np.ndarray, float, float]] = []
+    use_dx = abs(float(dx_bias)) >= 1e-3
+    if use_dx:
+        shift_i = math.floor(-float(dx_bias))
+        frac_s = -float(dx_bias) - shift_i
+        if frac_s >= 1.0 - 1e-6:
+            shift_i += 1
+            frac_s = 0.0
+    else:
+        shift_i = 0
+        frac_s = 0.0
+
+    l_prep: list[tuple[int, int, np.ndarray, np.ndarray]] = []
     for i, cl in enumerate(curves_l):
-        xs_l = sorted(cl.keys())
-        for j, cr in enumerate(curves_r):
-            if not use_dx:
-                common_x = [x for x in xs_l if x in cr]
-                if len(common_x) < min_cols:
-                    continue
-                overlap = len(common_x) / float(min(len(xs_l), len(cr)))
-                if overlap < min_overlap:
-                    continue
-                uvd = [(float(x), cl[x], cl[x] - cr[x]) for x in common_x]
-            else:
-                uvd = []
-                for x in xs_l:
-                    xr = float(x) - float(dx_bias)
-                    x0 = math.floor(xr)
-                    yr0 = cr.get(x0)
-                    if yr0 is None:
-                        continue
-                    frac = xr - x0
-                    if abs(frac) < 1e-6:
-                        yr = yr0
-                    else:
-                        yr1 = cr.get(x0 + 1)
-                        if yr1 is None:
-                            continue
-                        yr = (1.0 - frac) * yr0 + frac * yr1
-                    uvd.append((float(x), cl[x], cl[x] - yr))
-                if len(uvd) < min_cols:
-                    continue
-                overlap = len(uvd) / float(min(len(xs_l), len(cr)))
-                if overlap < min_overlap:
-                    continue
-            ds = np.array([p[2] for p in uvd], dtype=np.float64)
+        n_l = len(cl)
+        if n_l < min_cols:
+            continue
+        xs_a = np.fromiter(sorted(cl.keys()), dtype=np.int32, count=n_l)
+        ys_a = np.array([cl[int(x)] for x in xs_a], dtype=np.float64)
+        l_prep.append((i, n_l, xs_a, ys_a))
+
+    r_prep: list[tuple[int, int, np.ndarray]] = []
+    for j, cr in enumerate(curves_r):
+        n_r = len(cr)
+        if n_r < min_cols:
+            continue
+        xs_r = np.fromiter(cr.keys(), dtype=np.int32, count=n_r)
+        ys_r = np.fromiter(cr.values(), dtype=np.float64, count=n_r)
+        valid_r = (xs_r >= 0) & (xs_r < w)
+        if int(valid_r.sum()) < min_cols:
+            continue
+        lut = np.full(w + 2, np.nan, dtype=np.float64)
+        lut[xs_r[valid_r]] = ys_r[valid_r]
+        r_prep.append((j, n_r, lut))
+
+    pure_int = frac_s < 1e-6
+    scored: list[tuple[float, int, int, np.ndarray, float, float]] = []
+    for i, n_l, xs_a, ys_a in l_prep:
+        x0 = xs_a + shift_i
+        inb = ((x0 >= 0) & (x0 < w)) if pure_int else ((x0 >= 0) & (x0 + 1 < w))
+        if int(inb.sum()) < min_cols:
+            continue
+        xs_in = xs_a[inb]
+        ys_in = ys_a[inb]
+        x0_in = x0[inb]
+        x1_in = x0_in + 1
+        for j, n_r, r_lut in r_prep:
+            yr = r_lut[x0_in] if pure_int else ((1.0 - frac_s) * r_lut[x0_in] + frac_s * r_lut[x1_in])
+            ok_x = np.isfinite(yr)
+            n_com = int(ok_x.sum())
+            if n_com < min_cols:
+                continue
+            overlap = n_com / float(min(n_l, n_r))
+            if overlap < min_overlap:
+                continue
+            x_c = xs_in[ok_x]
+            yl_c = ys_in[ok_x]
+            ds = yl_c - yr[ok_x]
             valid_d = (ds >= d_lo) & (ds <= d_hi)
             if int(valid_d.sum()) < min_cols:
                 continue
-            uvd_valid = [p for p, ok in zip(uvd, valid_d) if ok]
             ds_valid = ds[valid_d]
             if len(ds_valid) >= 2:
                 dd = np.abs(np.diff(ds_valid))
                 if float(np.median(dd)) > 2.5 * s or float(np.percentile(dd, 90)) > 5.0 * s:
                     continue
+            uvd_valid = np.column_stack((x_c[valid_d].astype(np.float64), yl_c[valid_d], ds_valid))
             xyz = _triangulate_raw_q(uvd_valid, calib, w, h, z_min_mm, z_max_mm)
             if len(xyz) != len(uvd_valid) or len(xyz) < min_cols:
                 continue
@@ -1266,14 +1275,22 @@ class IncrementalFuser:
                     f"{'s' if self.missed_streak > 1 else ''})"
                 )
 
-    def _merge_markers(self, transformed_markers: np.ndarray, merge_dist_mm: float = 4.0) -> None:
+    def _merge_markers(
+        self, transformed_markers: np.ndarray, merge_dist_mm: float = 4.0, update_existing: bool = False
+    ) -> None:
         if len(transformed_markers) == 0:
             return
         if len(self.global_markers) == 0:
             self.global_markers = transformed_markers.copy()
             return
         dists = np.linalg.norm(transformed_markers[:, None, :] - self.global_markers[None, :, :], axis=2)
-        novel = transformed_markers[np.min(dists, axis=1) > merge_dist_mm]
+        nn = np.argmin(dists, axis=1)
+        min_d = dists[np.arange(len(transformed_markers)), nn]
+        if update_existing:
+            upd = min_d <= 1.8
+            for pt, g_idx in zip(transformed_markers[upd], nn[upd]):
+                self.global_markers[g_idx] = 0.85 * self.global_markers[g_idx] + 0.15 * pt
+        novel = transformed_markers[min_d > merge_dist_mm]
         if len(novel) > 0:
             self.global_markers = np.vstack((self.global_markers, novel))
 
@@ -1374,7 +1391,7 @@ class IncrementalFuser:
                 near_mask = markers_3d[:, 2] <= 370.0
                 if near_mask.any():
                     t_markers = (t_use[:3, :3] @ markers_3d[near_mask].T).T + t_use[:3, 3]
-                    self._merge_markers(t_markers)
+                    self._merge_markers(t_markers, update_existing=(n_inliers >= 5 and rmse <= 1.1))
         elif len(self.global_markers) >= 4:
             self._update_tracking(False, False, 0.0, 0.0, len(markers_3d))
             return idx, 0, 0.0, 0.0, False
@@ -2094,7 +2111,7 @@ class IncrementalFuser:
                         pcd_rad, _ = pcd.remove_radius_outlier(nb_points=nb_rad, radius=rad_r)
                         if len(pcd_rad.points) >= int(0.65 * len(pcd.points)):
                             pcd = pcd_rad
-                    eps_pre = 8.0 if is_sparse else 4.5
+                    eps_pre = 8.0 if is_sparse else (3.0 if self.voxel_size <= 0.25 else 4.5)
                     min_p_pre = 10 if is_sparse else 20
                     labels = np.array(pcd.cluster_dbscan(eps=eps_pre, min_points=min_p_pre))
                     valid_labels = labels[labels >= 0]
@@ -2245,7 +2262,7 @@ class IncrementalFuser:
                         pcd_post, _ = pcd.remove_radius_outlier(nb_points=6, radius=2.0)
                         if len(pcd_post.points) >= int(0.75 * len(pcd.points)):
                             pcd = pcd_post
-                        eps_post = 6.0 if is_sparse else 3.5
+                        eps_post = 6.0 if is_sparse else (2.2 if self.voxel_size <= 0.25 else 3.5)
                         min_p_post = 15 if is_sparse else 20
                         post_lbl = np.array(pcd.cluster_dbscan(eps=eps_post, min_points=min_p_post))
                         post_vl = post_lbl[post_lbl >= 0]
@@ -2300,6 +2317,12 @@ class IncrementalFuser:
                             if float(np.dot(nrms[pi], nrms[nn_c].mean(axis=0))) < 0.0:
                                 nrms_out[pi] = -nrms[pi]
                     pcd.normals = o3d.utility.Vector3dVector(nrms_out)
+                used_rmses = [
+                    r for (_, l_xyz, _, _), r, nin in zip(self._laser_frames, rmses, inlier_counts)
+                    if len(l_xyz) > 0 and nin >= min_inliers and r <= max_rmse
+                ]
+                if used_rmses:
+                    self.last_rmse = float(np.median(used_rmses))
                 self.global_pcd = pcd
                 return pcd
 
