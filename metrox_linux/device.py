@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -38,52 +39,55 @@ class MetroXDevice:
         self.timeout_ms = timeout_ms
         self._dev = None
         self._detached_hid = False
+        self._io_lock = threading.RLock()
 
     def connect(self, send_xu_init: bool = False) -> None:
         """Open the MetroX USB device and claim Interface 4 (HID)."""
         import usb.core
         import usb.util
 
-        backend = None
-        try:
-            import libusb_package
-            backend = libusb_package.get_libusb1_backend()
-        except ImportError:
-            pass
+        with self._io_lock:
+            backend = None
+            try:
+                import libusb_package
+                backend = libusb_package.get_libusb1_backend()
+            except ImportError:
+                pass
 
-        dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID, backend=backend)
-        if dev is None:
-            raise MetroXError(
-                f"Revopoint MetroX ({VENDOR_ID:04x}:{PRODUCT_ID:04x}) not found. "
-                "Check USB 3.0 connection and udev permissions."
-            )
-        self._dev = dev
+            dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID, backend=backend)
+            if dev is None:
+                raise MetroXError(
+                    f"Revopoint MetroX ({VENDOR_ID:04x}:{PRODUCT_ID:04x}) not found. "
+                    "Check USB 3.0 connection and udev permissions."
+                )
+            self._dev = dev
 
-        if dev.is_kernel_driver_active(IFACE_HID):
-            dev.detach_kernel_driver(IFACE_HID)
-            self._detached_hid = True
-        usb.util.claim_interface(dev, IFACE_HID)
+            if dev.is_kernel_driver_active(IFACE_HID):
+                dev.detach_kernel_driver(IFACE_HID)
+                self._detached_hid = True
+            usb.util.claim_interface(dev, IFACE_HID)
 
-        if send_xu_init:
-            self.send_uvc_xu_init()
+            if send_xu_init:
+                self.send_uvc_xu_init()
 
     def close(self) -> None:
         """Release Interface 4 and reattach kernel HID driver if detached."""
-        if self._dev is None:
-            return
-        import usb.util
+        with self._io_lock:
+            if self._dev is None:
+                return
+            import usb.util
 
-        try:
-            usb.util.release_interface(self._dev, IFACE_HID)
-            if self._detached_hid:
-                try:
-                    self._dev.attach_kernel_driver(IFACE_HID)
-                except Exception:
-                    pass
-        finally:
-            usb.util.dispose_resources(self._dev)
-            self._dev = None
-            self._detached_hid = False
+            try:
+                usb.util.release_interface(self._dev, IFACE_HID)
+                if self._detached_hid:
+                    try:
+                        self._dev.attach_kernel_driver(IFACE_HID)
+                    except Exception:
+                        pass
+            finally:
+                usb.util.dispose_resources(self._dev)
+                self._dev = None
+                self._detached_hid = False
 
     def __enter__(self) -> "MetroXDevice":
         self.connect()
@@ -101,43 +105,47 @@ class MetroXDevice:
         """Send UVC Extension Unit 4 init ('\\x01/tmp/inited') to DepthCam VC interface."""
         import usb.core
 
-        dev = self._require_dev()
-        # bmRequestType=0x21 (Class, Interface, OUT), bRequest=0x01 (SET_CUR),
-        # wValue=0x0100 (CS=1), wIndex=0x0400 (Unit 4, Interface 0)
-        try:
-            dev.ctrl_transfer(
-                0x21, 0x01, 0x0100, (4 << 8) | IFACE_DEPTH_VC, UVC_XU_INIT_PAYLOAD, timeout=self.timeout_ms
-            )
-        except usb.core.USBError as exc:
-            # When Linux uvcvideo already owns Interface 0, claiming it raises EBUSY (16);
-            # uvcvideo has already initialized the UVC control interface.
-            if exc.errno != 16:
-                raise
+        with self._io_lock:
+            dev = self._require_dev()
+            # bmRequestType=0x21 (Class, Interface, OUT), bRequest=0x01 (SET_CUR),
+            # wValue=0x0100 (CS=1), wIndex=0x0400 (Unit 4, Interface 0)
+            try:
+                dev.ctrl_transfer(
+                    0x21, 0x01, 0x0100, (4 << 8) | IFACE_DEPTH_VC, UVC_XU_INIT_PAYLOAD, timeout=self.timeout_ms
+                )
+            except usb.core.USBError as exc:
+                # When Linux uvcvideo already owns Interface 0, claiming it raises EBUSY (16);
+                # uvcvideo has already initialized the UVC control interface.
+                if exc.errno != 16:
+                    raise
 
     def _hid_write(self, pkt: bytes) -> None:
-        dev = self._require_dev()
-        if len(pkt) != HID_PACKET_SIZE:
-            raise ValueError(f"HID packet must be {HID_PACKET_SIZE} bytes, got {len(pkt)}")
-        written = dev.write(EP_HID_OUT, pkt, timeout=self.timeout_ms)
-        if written != HID_PACKET_SIZE:
-            raise MetroXError(f"Short HID write: {written}/{HID_PACKET_SIZE}")
+        with self._io_lock:
+            dev = self._require_dev()
+            if len(pkt) != HID_PACKET_SIZE:
+                raise ValueError(f"HID packet must be {HID_PACKET_SIZE} bytes, got {len(pkt)}")
+            written = dev.write(EP_HID_OUT, pkt, timeout=self.timeout_ms)
+            if written != HID_PACKET_SIZE:
+                raise MetroXError(f"Short HID write: {written}/{HID_PACKET_SIZE}")
 
     def _hid_read(self) -> bytes:
-        dev = self._require_dev()
-        data = bytes(dev.read(EP_HID_IN, HID_PACKET_SIZE, timeout=self.timeout_ms))
-        return data
+        with self._io_lock:
+            dev = self._require_dev()
+            data = bytes(dev.read(EP_HID_IN, HID_PACKET_SIZE, timeout=self.timeout_ms))
+            return data
 
     def download_file(self, remote_path: str) -> bytes:
         """Read a file from the scanner's embedded Linux filesystem via CMD_FILE_READ."""
-        self._hid_write(build_file_read_packet(remote_path))
-        first = self._hid_read()
-        status, total_len, chunk = parse_file_read_header(first)
-        if status != CMD_FILE_READ_OK:
-            raise FileNotFoundError(f"Remote file not found or unreadable: {remote_path} (status=0x{status:02x})")
-        buf = bytearray(chunk)
-        while len(buf) < total_len:
-            buf.extend(self._hid_read())
-        return bytes(buf[:total_len])
+        with self._io_lock:
+            self._hid_write(build_file_read_packet(remote_path))
+            first = self._hid_read()
+            status, total_len, chunk = parse_file_read_header(first)
+            if status != CMD_FILE_READ_OK:
+                raise FileNotFoundError(f"Remote file not found or unreadable: {remote_path} (status=0x{status:02x})")
+            buf = bytearray(chunk)
+            while len(buf) < total_len:
+                buf.extend(self._hid_read())
+            return bytes(buf[:total_len])
 
     def download_calibration(self, out_dir: str | Path) -> dict[str, int]:
         """Download all standard MetroX calibration files into out_dir."""
@@ -155,37 +163,41 @@ class MetroXDevice:
 
     def shell(self, command: str, wait_reply: bool = False) -> Optional[bytes]:
         """Execute a shell command on the scanner via CMD_SHELL (0x0101 / 0x1000)."""
-        self._hid_write(build_shell_packet(command))
-        if wait_reply:
-            return self._hid_read()
-        return None
+        with self._io_lock:
+            self._hid_write(build_shell_packet(command))
+            if wait_reply:
+                return self._hid_read()
+            return None
 
     def send_reg_op(self, reg: int, *values: int) -> None:
         """Send a 0x0505 / 0x1000 HID register operation (used for mode transitions)."""
         from .protocol import build_hid_packet
 
         body = struct.pack(f"<III{len(values)}i", 0x100, reg, len(values), *values)
-        self._hid_write(build_hid_packet(0x0505, 0x1000, body=body))
+        with self._io_lock:
+            self._hid_write(build_hid_packet(0x0505, 0x1000, body=body))
 
     def imu_query(self, query: str = "imu&get_IMUStatus") -> bytes:
         """Send an IMU query via CMD_IMU (0x0104)."""
-        self._hid_write(build_imu_packet(query))
-        try:
-            return self._hid_read()
-        except Exception:
-            return b""
+        with self._io_lock:
+            self._hid_write(build_imu_packet(query))
+            try:
+                return self._hid_read()
+            except Exception:
+                return b""
 
     def get_usb_speed(self) -> str:
         """Query the scanner's negotiated USB speed ('super-speed', 'high-speed', etc.)."""
-        self.shell(
-            "cat /sys/devices/platform/usbdrd/fcc00000.dwc3/udc/fcc00000.dwc3/current_speed "
-            "> /tmp/webroot/.currentSpeed"
-        )
-        time.sleep(0.05)
-        try:
-            return self.download_file("/tmp/webroot/.currentSpeed").decode("utf-8", errors="replace").strip()
-        except FileNotFoundError:
-            return "unknown"
+        with self._io_lock:
+            self.shell(
+                "cat /sys/devices/platform/usbdrd/fcc00000.dwc3/udc/fcc00000.dwc3/current_speed "
+                "> /tmp/webroot/.currentSpeed"
+            )
+            time.sleep(0.05)
+            try:
+                return self.download_file("/tmp/webroot/.currentSpeed").decode("utf-8", errors="replace").strip()
+            except FileNotFoundError:
+                return "unknown"
 
     def configure_full_field(
         self,
@@ -199,6 +211,7 @@ class MetroXDevice:
         pulse_us = max(100, min(int(exposure_us), 3000))
         sensor_gain = max(1, min(int(gain), 20)) * 12
         cmds = [
+            preisp_cmd(0x48D, 0),
             preisp_cmd(0xB03, 0),
             preisp_cmd(0xB01, 0),
             preisp_cmd(0xB05, 0),
@@ -218,17 +231,18 @@ class MetroXDevice:
             preisp_cmd(0x910, max(int(exposure_us), 7000)),
             preisp_cmd(0x911, pulse_us),
             preisp_cmd(0xB07, 81),
-            preisp_cmd(0x707, 210, 350),
+            preisp_cmd(0x707, 150, 500),
             preisp_cmd(0x705, 5, target="/dev/rk_preisp_1"),
             preisp_cmd(0x705, 5, target="/dev/rk_preisp_2"),
             preisp_cmd(0xA04, 0, target="/dev/rk_preisp_1"),
             preisp_cmd(0xA04, 0, target="/dev/rk_preisp_2"),
             preisp_cmd(0xB04, 1),
-            preisp_cmd(0x484, 1),
+            preisp_cmd(0x484, 1 if projector else 0),
         ]
-        for c in cmds:
-            self.shell(c)
-            time.sleep(0.01)
+        with self._io_lock:
+            for c in cmds:
+                self.shell(c)
+                time.sleep(0.01)
 
     def configure_laser(
         self,
@@ -239,15 +253,21 @@ class MetroXDevice:
         laser_power: int = 255,
         gain: int = 3,
         laser_on: bool = True,
+        keep_stream: bool = False,
     ) -> None:
         """Configure the MetroX for blue-laser line stereo capture (from Capture2)."""
         pulse_us = max(100, min(int(laser_exposure_us if laser_exposure_us is not None else exposure_us), 3000))
         sensor_gain = max(1, min(int(gain), 20)) * 12
+        pwr = max(0, min(255, int(laser_power))) if laser_on else 0
+        gain_reg = "0x40" if width >= 1600 else "0x10"
+        b07 = 81 if width >= 1600 else 58
+        ir_exp = max(int(exposure_us), 15000 if width >= 1600 else 7000)
         cmds = [
+            preisp_cmd(0x484, 0),
             preisp_cmd(0x3001, 7),
             preisp_cmd(0x488, 0),
-            preisp_cmd(0x903, "0x10"),
-            preisp_cmd(0xB07, 58),
+            preisp_cmd(0x903, gain_reg),
+            preisp_cmd(0xB07, b07),
             preisp_cmd(0xB05, 0),
             preisp_cmd(0xB03, 0),
             preisp_cmd(0x702, width, height, target="/dev/rk_preisp_1"),
@@ -256,34 +276,132 @@ class MetroXDevice:
             preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
             preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_1"),
             preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_2"),
-            preisp_cmd(0xB01, 1 if laser_on else 0),
-            preisp_cmd(0x910, max(int(exposure_us), 7000)),
+            preisp_cmd(0xB01, 1 if (laser_on or keep_stream) else 0),
+            preisp_cmd(0x910, ir_exp),
             preisp_cmd(0x911, pulse_us),
-            preisp_cmd(0x48D, laser_power),
+            preisp_cmd(0x48D, pwr),
             preisp_cmd(0xB08, 1406),
             preisp_cmd(0xB04, 1),
         ]
-        for c in cmds:
-            self.shell(c)
-            time.sleep(0.01)
+        with self._io_lock:
+            for c in cmds:
+                self.shell(c)
+                time.sleep(0.01)
+
+    def set_laser_enabled(self, enabled: bool, laser_power: int = 255) -> None:
+        """Toggle laser emitter power (0x48D) while keeping UVC streaming active (0xB01 1)."""
+        with self._io_lock:
+            self.shell(preisp_cmd(0xB01, 1))
+            pwr = max(0, min(255, int(laser_power))) if enabled else 0
+            self.shell(preisp_cmd(0x48D, pwr))
+
+    def activate_laser_stream(
+        self,
+        exposure_us: int = 1200,
+        gain: int = 4,
+        laser_power: int = 255,
+        laser_on: bool = True,
+        gain_reg: str = "0x40",
+        b07: Optional[int] = None,
+    ) -> None:
+        """Re-apply laser mode/trigger registers on an already-open laser UVC stream (no 0x702/0x483)."""
+        pulse_us = max(100, min(int(exposure_us), 3000))
+        sensor_gain = max(1, min(int(gain), 20)) * 12
+        pwr = max(0, min(255, int(laser_power))) if laser_on else 0
+        ir_exp = max(int(exposure_us), 15000 if gain_reg != "0x10" else 7000)
+        b07_val = int(b07) if b07 is not None else (58 if gain_reg == "0x10" else 81)
+        cmds = [
+            preisp_cmd(0x3001, 7),
+            preisp_cmd(0xB07, b07_val),
+            preisp_cmd(0xB05, 0),
+            preisp_cmd(0xB03, 0),
+            preisp_cmd(0x903, gain_reg),
+            preisp_cmd(0xA05, gain, target="/dev/rk_preisp_1"),
+            preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_1"),
+            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_2"),
+            preisp_cmd(0xB01, 1),
+            preisp_cmd(0x910, ir_exp),
+            preisp_cmd(0x911, pulse_us),
+            preisp_cmd(0x48D, pwr),
+            preisp_cmd(0xB08, 1406),
+            preisp_cmd(0xB04, 1),
+        ]
+        with self._io_lock:
+            for c in cmds:
+                self.shell(c)
+                time.sleep(0.01)
+
+    def soft_reset_device(self, width: int = 800, height: int = 600) -> None:
+        """Reset pre-ISP sensor geometry and laser/projector enables without dropping USB."""
+        with self._io_lock:
+            self.shell(preisp_cmd(0x702, width, height, target="/dev/rk_preisp_1"))
+            self.shell(preisp_cmd(0x702, width, height, target="/dev/rk_preisp_2"))
+            self.shell(preisp_cmd(0xB01, 1))
+            self.shell(preisp_cmd(0x484, 0))
+            self.shell(preisp_cmd(0x48D, 0))
+
+    def hard_reset_usb(self, use_reboot: bool = False, wait_s: float = 28.0) -> bool:
+        """Recover from USB/UVC EP0 wedges via USB reset or scanner HID reboot, then reconnect."""
+        import usb.core
+
+        with self._io_lock:
+            if self._dev is not None:
+                try:
+                    if use_reboot:
+                        self.shell("reboot")
+                    else:
+                        self._dev.reset()
+                except Exception:
+                    pass
+            try:
+                self.close()
+            except Exception:
+                self._dev = None
+                self._detached_hid = False
+
+            time.sleep(6.0 if use_reboot else 3.0)
+            backend = None
+            try:
+                import libusb_package
+                backend = libusb_package.get_libusb1_backend()
+            except ImportError:
+                pass
+
+            deadline = time.monotonic() + float(wait_s)
+            while time.monotonic() < deadline:
+                u = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID, backend=backend)
+                v4l = find_v4l2_devices()
+                if u is not None and v4l.get("depth"):
+                    time.sleep(1.5 if use_reboot else 1.0)
+                    try:
+                        self.connect()
+                        self.send_uvc_xu_init()
+                        return True
+                    except Exception:
+                        pass
+                time.sleep(0.5)
+            return False
 
     def set_exposure_gain(self, exposure_us: int, gain: int) -> None:
         """Update live exposure pulse (0x911, 100-3000us) and sensor gain (0x706) without restarting stream."""
         pulse_us = max(100, min(int(exposure_us), 3000))
         sensor_gain = max(1, min(int(gain), 20)) * 12
-        for c in (
-            preisp_cmd(0x911, pulse_us),
-            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_1"),
-            preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_2"),
-            preisp_cmd(0xA05, gain, target="/dev/rk_preisp_1"),
-            preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
-        ):
-            self.shell(c)
-            time.sleep(0.005)
+        with self._io_lock:
+            for c in (
+                preisp_cmd(0x911, pulse_us),
+                preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_1"),
+                preisp_cmd(0x706, sensor_gain, target="/dev/rk_preisp_2"),
+                preisp_cmd(0xA05, gain, target="/dev/rk_preisp_1"),
+                preisp_cmd(0xA05, gain, target="/dev/rk_preisp_2"),
+            ):
+                self.shell(c)
+                time.sleep(0.005)
 
     def trigger_frame(self) -> None:
         """Send a frame/laser pulse trigger (0xb04 1)."""
-        self.shell(preisp_cmd(0xB04, 1))
+        with self._io_lock:
+            self.shell(preisp_cmd(0xB04, 1))
 
 
 def find_v4l2_devices() -> dict[str, list[str]]:
