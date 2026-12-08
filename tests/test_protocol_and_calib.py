@@ -755,6 +755,100 @@ class MarkerAlignmentTests(unittest.TestCase):
         self.assertLess(max(abs(c1[x] - gt1[x]) for x in range(165, 335) if x in c1), 0.30)
         self.assertLess(max(abs(c2[x] - gt2[x]) for x in range(165, 335) if x in c2), 0.30)
 
+    def test_bluetooth_turntable_commands_and_adaptive_speed(self) -> None:
+        from unittest.mock import MagicMock
+        from metrox_linux.bluetooth import (
+            RevopointTurntableClient,
+            compute_adaptive_speed,
+            format_tilt_value_cmd,
+            format_turn_angle_cmd,
+            format_turn_speed_cmd,
+        )
+
+        # Lower FPS -> larger sec/rev (slower); higher FPS -> smaller sec/rev (faster)
+        sp_low = compute_adaptive_speed(2.0, mode="laser", high_res=True)
+        sp_mid = compute_adaptive_speed(6.0, mode="full-field", high_res=False)
+        sp_high = compute_adaptive_speed(15.0, mode="laser", high_res=False)
+        self.assertGreater(sp_low, sp_mid)
+        self.assertGreater(sp_mid, sp_high)
+        self.assertEqual(compute_adaptive_speed(0.5, mode="laser", high_res=True), 90.0)
+        self.assertEqual(compute_adaptive_speed(60.0, mode="laser", high_res=False), 18.0)
+
+        self.assertEqual(format_turn_speed_cmd(5.0), "+CT,TURNSPEED=18.0;")
+        self.assertEqual(format_turn_speed_cmd(120.0), "+CT,TURNSPEED=90.0;")
+        self.assertEqual(format_turn_angle_cmd(360.0), "+CT,TURNANGLE=360.0;")
+        self.assertEqual(format_tilt_value_cmd(45.0), "+CR,TILTVALUE=30.0;")
+        self.assertEqual(format_tilt_value_cmd(-45.0), "+CR,TILTVALUE=-30.0;")
+
+        tt = RevopointTurntableClient()
+        try:
+            sent: list[str] = []
+            tt.connected = True
+            tt.send_command = MagicMock(side_effect=lambda cmd, wait_rx_s=0.0: (sent.append(cmd), "+OK;")[1])  # type: ignore[method-assign]
+            tt.set_rotation_speed(42.0)
+            tt.start_rotation(3600.0)
+            tt.set_tilt(12.0)
+            tt.stop_rotation()
+            tt.home_tilt()
+            self.assertEqual(
+                sent,
+                ["+CT,TURNSPEED=42.0;", "+CT,TURNANGLE=3600.0;", "+CR,TILTVALUE=12.0;", "+CT,STOP;", "+CR,TOZERO;"],
+            )
+        finally:
+            tt.shutdown()
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2") is not None, "opencv-python (cv2) not installed")
+    def test_scanner_session_auto_turntable_tracking_and_fps(self) -> None:
+        from unittest.mock import MagicMock
+        from metrox_linux.web_ui import ScannerSession
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = ScannerSession(out_dir=tmp)
+            try:
+                sess._turntable.connected = True
+                sess._turntable.set_rotation_speed = MagicMock(return_value=True)  # type: ignore[method-assign]
+                sess._turntable.start_rotation = MagicMock(return_value=True)  # type: ignore[method-assign]
+                sess._turntable.stop_rotation = MagicMock(return_value=True)  # type: ignore[method-assign]
+                sess._turntable.set_tilt = MagicMock(return_value=True)  # type: ignore[method-assign]
+
+                class DummyFuser:
+                    tracking_state = "ok"
+                    missed_streak = 0
+
+                sess._fuser = DummyFuser()  # type: ignore[assignment]
+                sess.tt_spinning = True
+                sess.tt_speed = 36.0
+                sess.fps = 2.0
+                sess.mode = "laser"
+                sess.high_res = True
+                sess._tt_last_speed_ts = 0.0
+
+                # 1. Low FPS slows turntable down (higher sec/rev)
+                sess._turntable_auto_step()
+                self.assertEqual(sess.tt_speed, 90.0)
+                sess._turntable.set_rotation_speed.assert_called_with(90.0)
+
+                # 2. Lost tracking pauses turntable
+                DummyFuser.tracking_state = "lost"
+                DummyFuser.missed_streak = 3
+                sess._turntable_auto_step()
+                self.assertFalse(sess.tt_spinning)
+                self.assertTrue(sess.tt_paused_tracking)
+                sess._turntable.stop_rotation.assert_called_once()
+
+                # 3. Tracking recovery resumes rotation cleanly
+                DummyFuser.tracking_state = "recovered"
+                DummyFuser.missed_streak = 0
+                sess.fps = 20.0
+                sess.high_res = False
+                sess._turntable_auto_step()
+                self.assertTrue(sess.tt_spinning)
+                self.assertFalse(sess.tt_paused_tracking)
+                self.assertEqual(sess.tt_speed, 18.0)
+                sess._turntable.start_rotation.assert_called_with(3600.0)
+            finally:
+                sess._turntable.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

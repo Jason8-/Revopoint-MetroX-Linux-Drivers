@@ -16,6 +16,14 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from .bluetooth import (
+    TILT_MAX_DEG,
+    TILT_MIN_DEG,
+    TURN_SPEED_MAX_S,
+    TURN_SPEED_MIN_S,
+    RevopointTurntableClient,
+    compute_adaptive_speed,
+)
 from .calibration import RgbCalibration, load_rgb_calibration, parse_camparam_yaml
 from .device import MetroXDevice, find_v4l2_devices, preisp_cmd
 from .scanner import IncrementalFuser, build_poisson_mesh
@@ -119,6 +127,34 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="metric-box">RMSE (mm)<b id="mRmse">0.00</b></div>
         <div class="metric-box">Camera<b id="mCam">ready</b></div>
       </div>
+      <label style="margin-top:14px">Bluetooth Accessories &amp; Turntable</label>
+      <div class="row" style="margin-top:4px">
+        <button id="btnBtScan" class="btn-sec btn-sm" style="flex:1" onclick="scanBluetooth()">Scan BLE</button>
+        <button id="btnBtConn" class="btn-start btn-sm" style="flex:1" onclick="connectBluetooth()">Pair &amp; Connect</button>
+        <button id="btnBtDisc" class="btn-warn btn-sm" style="flex:1" onclick="disconnectBluetooth()" disabled>Disconnect</button>
+      </div>
+      <select id="btDevices" style="margin-top:6px">
+        <option value="">-- Click Scan BLE to find REVO_DUAL_AXIS_TABLE --</option>
+      </select>
+      <div id="ttBanner" class="track-banner">Turntable: Not Connected</div>
+      <label class="check-row"><input id="ttManual" type="checkbox" onchange="applyTurntable()"> Manual Turntable Control</label>
+      <label class="check-row"><input id="ttAutoTilt" type="checkbox" checked onchange="applyTurntable()"> Auto-Tilt Sweep (&plusmn;12&deg;)</label>
+      <label>Speed (sec/rev, lower = faster): <span id="ttSpeedVal">36</span>s</label>
+      <input id="ttSpeed" type="range" min="18" max="90" step="2" value="36" disabled
+             oninput="ttSpeedVal.textContent=this.value">
+      <label>Tilt Angle (&deg;): <span id="ttTiltVal">0</span>&deg;</label>
+      <input id="ttTilt" type="range" min="-30" max="30" step="1" value="0" disabled
+             oninput="ttTiltVal.textContent=this.value">
+      <div class="row" style="margin-top:6px">
+        <button id="btnTtApply" class="btn-sec btn-sm" style="flex:1" onclick="applyTurntable()" disabled>Apply</button>
+        <button id="btnTtSpin" class="btn-start btn-sm" style="flex:1" onclick="ttAction('start')" disabled>Spin</button>
+        <button id="btnTtStop" class="btn-stop btn-sm" style="flex:1" onclick="ttAction('stop')" disabled>Pause</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button id="btnTtTiltDn" class="btn-warn btn-sm" style="flex:1" onclick="setTiltPreset(-12)" disabled>Tilt -12&deg;</button>
+        <button id="btnTtTilt0" class="btn-warn btn-sm" style="flex:1" onclick="ttAction('home_tilt')" disabled>Tilt 0&deg;</button>
+        <button id="btnTtTiltUp" class="btn-warn btn-sm" style="flex:1" onclick="setTiltPreset(12)" disabled>Tilt +12&deg;</button>
+      </div>
       <label>Scan History</label>
       <div class="history" id="history">Loading...</div>
       <div class="status" id="status">Initializing...</div>
@@ -152,6 +188,88 @@ const elMMarkers = document.getElementById('mMarkers');
 const elMRecov = document.getElementById('mRecov');
 const elMRmse = document.getElementById('mRmse');
 const elMCam = document.getElementById('mCam');
+const elBtnBtScan = document.getElementById('btnBtScan');
+const elBtnBtConn = document.getElementById('btnBtConn');
+const elBtnBtDisc = document.getElementById('btnBtDisc');
+const elBtDevices = document.getElementById('btDevices');
+const elTtBanner = document.getElementById('ttBanner');
+const elTtManual = document.getElementById('ttManual');
+const elTtAutoTilt = document.getElementById('ttAutoTilt');
+const elTtSpeed = document.getElementById('ttSpeed');
+const elTtSpeedVal = document.getElementById('ttSpeedVal');
+const elTtTilt = document.getElementById('ttTilt');
+const elTtTiltVal = document.getElementById('ttTiltVal');
+const elBtnTtApply = document.getElementById('btnTtApply');
+const elBtnTtSpin = document.getElementById('btnTtSpin');
+const elBtnTtStop = document.getElementById('btnTtStop');
+const elBtnTtTiltDn = document.getElementById('btnTtTiltDn');
+const elBtnTtTilt0 = document.getElementById('btnTtTilt0');
+const elBtnTtTiltUp = document.getElementById('btnTtTiltUp');
+
+function renderBtDevices(devices, connectedAddr) {
+  if (!devices || !devices.length) return;
+  const cur = elBtDevices.value;
+  elBtDevices.innerHTML = devices.map(d => {
+    const tag = d.is_revopoint ? '[REVOPOINT] ' : '';
+    const conn = (connectedAddr && d.address === connectedAddr) ? ' (Connected)' : '';
+    return `<option value="${d.address}" data-name="${d.name}">${tag}${d.name} (${d.rssi}dBm)${conn}</option>`;
+  }).join('');
+  if (cur && [...elBtDevices.options].some(o => o.value === cur)) elBtDevices.value = cur;
+}
+async function scanBluetooth() {
+  elBtnBtScan.disabled = true;
+  elBtnBtScan.textContent = 'Scanning...';
+  try {
+    const res = await post('/api/bluetooth/scan', {});
+    renderBtDevices(res.data.devices || [], null);
+  } finally {
+    elBtnBtScan.disabled = false;
+    elBtnBtScan.textContent = 'Scan BLE';
+  }
+}
+async function connectBluetooth() {
+  const opt = elBtDevices.options[elBtDevices.selectedIndex];
+  const addr = opt ? opt.value : '';
+  const name = opt ? (opt.getAttribute('data-name') || opt.textContent) : '';
+  if (!addr) { await scanBluetooth(); }
+  const opt2 = elBtDevices.options[elBtDevices.selectedIndex];
+  const addr2 = opt2 ? opt2.value : '';
+  const name2 = opt2 ? (opt2.getAttribute('data-name') || '') : '';
+  if (!addr2) return;
+  elBtnBtConn.disabled = true;
+  elBtnBtConn.textContent = 'Pairing...';
+  try {
+    await post('/api/bluetooth/connect', { address: addr2, name: name2 });
+  } finally {
+    elBtnBtConn.disabled = false;
+    elBtnBtConn.textContent = 'Pair & Connect';
+  }
+}
+async function disconnectBluetooth() {
+  await post('/api/bluetooth/disconnect', {});
+}
+function applyTurntable() {
+  post('/api/turntable/config', {
+    manual: elTtManual.checked,
+    auto_tilt: elTtAutoTilt.checked,
+    speed: +elTtSpeed.value,
+    tilt: +elTtTilt.value
+  });
+}
+function ttAction(action) {
+  post('/api/turntable/config', {
+    manual: elTtManual.checked,
+    auto_tilt: elTtAutoTilt.checked,
+    speed: +elTtSpeed.value,
+    tilt: +elTtTilt.value,
+    action
+  });
+}
+function setTiltPreset(deg) {
+  elTtTilt.value = deg;
+  elTtTiltVal.textContent = deg;
+  applyTurntable();
+}
 
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {}) });
@@ -338,6 +456,34 @@ setInterval(async () => {
       elGain.value = s.gain;
       elGainVal.textContent = s.gain;
     }
+    const ttConn = !!s.tt_connected;
+    elBtnBtDisc.disabled = !ttConn;
+    elTtManual.checked = !!s.tt_manual;
+    elTtAutoTilt.checked = !!s.tt_auto_tilt;
+    elTtSpeed.disabled = !ttConn || !s.tt_manual;
+    elTtTilt.disabled = !ttConn;
+    elBtnTtApply.disabled = !ttConn;
+    elBtnTtSpin.disabled = !ttConn;
+    elBtnTtStop.disabled = !ttConn;
+    elBtnTtTiltDn.disabled = !ttConn;
+    elBtnTtTilt0.disabled = !ttConn;
+    elBtnTtTiltUp.disabled = !ttConn;
+    if (!s.tt_manual || !ttConn) {
+      elTtSpeed.value = Math.round(s.tt_speed ?? 36);
+      elTtSpeedVal.textContent = Math.round(s.tt_speed ?? 36);
+      elTtTilt.value = Math.round(s.tt_tilt ?? 0);
+      elTtTiltVal.textContent = Math.round(s.tt_tilt ?? 0);
+    }
+    elTtBanner.className = 'track-banner' + (
+      !ttConn ? '' : (s.tt_paused_tracking ? ' track-lost' : (s.tt_spinning ? ' track-ok' : ' track-recovered'))
+    );
+    elTtBanner.textContent = !ttConn
+      ? `Turntable: ${s.tt_status || 'Not Connected'}`
+      : (s.tt_paused_tracking
+          ? `Turntable: PAUSED (Tracking Lost) | Tilt ${Math.round(s.tt_tilt ?? 0)}deg`
+          : (s.tt_spinning
+              ? `Turntable: Spinning ${Math.round(s.tt_speed ?? 36)}s/rev (${s.tt_manual ? 'Manual' : 'Auto FPS'}) | Tilt ${Math.round(s.tt_tilt ?? 0)}deg`
+              : `Turntable: Ready (${s.tt_name || s.tt_address}) | Tilt ${Math.round(s.tt_tilt ?? 0)}deg`));
     if (s.scanning) refreshPreview3D();
     if (wasFusing && !s.fusing) { refreshHistory(); refreshPreview3D(); }
     wasFusing = !!s.fusing;
@@ -402,6 +548,16 @@ class ScannerSession:
         self._rgb_calib: Optional[RgbCalibration] = None
         self._pending_reset = False
         self._reset_event = threading.Event()
+        self._turntable = RevopointTurntableClient(config_path=self.out_dir.parent / ".turntable.json")
+        self.tt_manual: bool = False
+        self.tt_auto_tilt: bool = True
+        self.tt_speed: float = 36.0
+        self.tt_tilt: float = 0.0
+        self.tt_spinning: bool = False
+        self.tt_paused_tracking: bool = False
+        self._tt_last_speed_ts: float = 0.0
+        self._tt_last_tilt_ts: float = 0.0
+        self._tt_tilt_idx: int = 0
 
     def _use_2mp(self) -> bool:
         return self.high_res and self.mode == "laser"
@@ -568,6 +724,107 @@ class ScannerSession:
             self._dev.close()
         if was_2mp:
             self._reset_uvc_format_yuy2()
+        try:
+            self._turntable.shutdown()
+        except Exception:
+            pass
+
+    def bt_scan(self, timeout_s: float = 5.0) -> list[dict]:
+        return self._turntable.scan_devices(timeout_s=timeout_s)
+
+    def bt_connect(self, address: str, name: Optional[str] = None) -> bool:
+        ok = self._turntable.connect(address, name=name)
+        if ok:
+            self.tt_tilt = 0.0
+            self.tt_spinning = False
+            self.tt_paused_tracking = False
+        return ok
+
+    def bt_disconnect(self) -> None:
+        self.tt_spinning = False
+        self.tt_paused_tracking = False
+        self._turntable.disconnect()
+
+    def configure_turntable(
+        self,
+        manual: Optional[bool] = None,
+        speed: Optional[float] = None,
+        tilt: Optional[float] = None,
+        auto_tilt: Optional[bool] = None,
+        action: Optional[str] = None,
+    ) -> None:
+        if manual is not None:
+            self.tt_manual = bool(manual)
+        if auto_tilt is not None:
+            self.tt_auto_tilt = bool(auto_tilt)
+        if not self._turntable.connected:
+            return
+        if speed is not None:
+            sp = max(TURN_SPEED_MIN_S, min(TURN_SPEED_MAX_S, float(speed)))
+            if self.tt_manual or not self.scanning:
+                self._turntable.set_rotation_speed(sp)
+                self.tt_speed = sp
+        if tilt is not None:
+            tl = max(TILT_MIN_DEG, min(TILT_MAX_DEG, float(tilt)))
+            if abs(tl - self.tt_tilt) > 0.25 or action is None:
+                self._turntable.set_tilt(tl)
+                self.tt_tilt = tl
+        if action == "start":
+            self._turntable.set_rotation_speed(self.tt_speed)
+            self._turntable.start_rotation(3600.0)
+            self.tt_spinning = True
+            self.tt_paused_tracking = False
+        elif action == "stop":
+            self._turntable.stop_rotation()
+            self.tt_spinning = False
+            self.tt_paused_tracking = False
+        elif action == "home_rot":
+            self._turntable.home_rotation()
+            self.tt_spinning = False
+            self.tt_paused_tracking = False
+        elif action == "home_tilt":
+            self._turntable.home_tilt()
+            self.tt_tilt = 0.0
+
+    def _turntable_auto_step(self) -> None:
+        """Automated turntable control: pause on tracking loss, resume on recovery, adapt speed to FPS & tilt."""
+        if not self._turntable.connected or self.tt_manual or self._fuser is None:
+            return
+        now = time.monotonic()
+        ts = self._fuser.tracking_state
+        missed = self._fuser.missed_streak
+
+        if (ts in ("degraded", "lost") and missed >= 2) or ts == "lost":
+            if self.tt_spinning:
+                self._turntable.stop_rotation()
+                self.tt_spinning = False
+                self.tt_paused_tracking = True
+            return
+
+        if self.tt_paused_tracking and ts in ("ok", "recovered") and missed == 0:
+            target_s = compute_adaptive_speed(self.fps, self.mode, self.high_res)
+            self._turntable.set_rotation_speed(target_s)
+            self._turntable.start_rotation(3600.0)
+            self.tt_speed = target_s
+            self.tt_spinning = True
+            self.tt_paused_tracking = False
+            self._tt_last_speed_ts = now
+            return
+
+        if self.tt_spinning and ts in ("ok", "recovered") and (now - self._tt_last_speed_ts) >= 1.5:
+            target_s = compute_adaptive_speed(self.fps, self.mode, self.high_res)
+            if abs(target_s - self.tt_speed) >= 4.0:
+                self._turntable.set_rotation_speed(target_s)
+                self.tt_speed = target_s
+            self._tt_last_speed_ts = now
+
+        if self.tt_auto_tilt and self.tt_spinning and ts == "ok" and (now - self._tt_last_tilt_ts) >= 7.0:
+            self._tt_tilt_idx = (self._tt_tilt_idx + 1) % 4
+            next_tilt = (0.0, 12.0, 0.0, -10.0)[self._tt_tilt_idx]
+            if abs(next_tilt - self.tt_tilt) > 0.5:
+                self._turntable.set_tilt(next_tilt)
+                self.tt_tilt = next_tilt
+            self._tt_last_tilt_ts = now
 
     def _apply_hardware(self, mode: str, exposure: int, gain: int, high_res: Optional[bool] = None) -> None:
         self.mode = mode
@@ -706,6 +963,7 @@ class ScannerSession:
                 time.sleep(0.005 if self.mode == "laser" else 0.03)
                 continue
             _, _, _, _, _ = self._fuser.add_frame(frame[0], frame[1], rgb_bgr=frame[2], ir_right=frame[3])
+            self._turntable_auto_step()
             self.captured_frames = self._fuser.frame_count
             self.accepted_frames = self._fuser.accepted_count
             self.last_points = len(self._fuser.global_pcd.points)
@@ -776,6 +1034,16 @@ class ScannerSession:
             self.last_message = f"Scanning ({self.mode}, {self._current_scan_id})..."
         if need_laser_on and self._dev is not None:
             self._dev.set_laser_enabled(True)
+        if self._turntable.connected and not self.tt_manual:
+            init_s = compute_adaptive_speed(self.fps, self.mode, self.high_res)
+            self._turntable.set_rotation_speed(init_s)
+            self._turntable.start_rotation(3600.0)
+            self.tt_speed = init_s
+            self.tt_spinning = True
+            self.tt_paused_tracking = False
+            self._tt_last_speed_ts = time.monotonic()
+            self._tt_last_tilt_ts = time.monotonic()
+            self._tt_tilt_idx = 0
         self._scan_thread = threading.Thread(target=self._scan_worker, daemon=True)
         self._scan_thread.start()
         return True
@@ -794,6 +1062,14 @@ class ScannerSession:
             self.last_message = f"Finalizing {self.last_points} pts..."
         if need_laser_off and self._dev is not None:
             self._dev.set_laser_enabled(False)
+        if self._turntable.connected:
+            if self.tt_spinning:
+                self._turntable.stop_rotation()
+                self.tt_spinning = False
+            self.tt_paused_tracking = False
+            if not self.tt_manual and self.tt_auto_tilt and abs(self.tt_tilt) > 0.5:
+                self._turntable.home_tilt()
+                self.tt_tilt = 0.0
 
         def _fuse() -> None:
             import open3d as o3d
@@ -1119,6 +1395,16 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                     "last_fitness": round(float(getattr(fuser, "last_fitness", 0.0)), 3) if fuser else 0.0,
                     "last_rmse": round(float(getattr(fuser, "last_rmse", 0.0)), 3) if fuser else 0.0,
                     "last_markers": int(getattr(fuser, "last_markers_count", 0)) if fuser else 0,
+                    "tt_connected": session._turntable.connected,
+                    "tt_address": session._turntable.address,
+                    "tt_name": session._turntable.name,
+                    "tt_status": session._turntable.last_status,
+                    "tt_manual": session.tt_manual,
+                    "tt_auto_tilt": session.tt_auto_tilt,
+                    "tt_speed": round(session.tt_speed, 1),
+                    "tt_tilt": round(session.tt_tilt, 1),
+                    "tt_spinning": session.tt_spinning,
+                    "tt_paused_tracking": session.tt_paused_tracking,
                     "message": session.last_message,
                 }).encode("utf-8")
                 self.send_response(200)
@@ -1128,6 +1414,17 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
             elif self.path == "/api/preview3d":
                 pts_l, cols_l = session._live_preview
                 data = json.dumps({"pts": pts_l, "cols": cols_l, "total": session.last_points}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+            elif self.path == "/api/bluetooth/devices":
+                data = json.dumps({
+                    "connected": session._turntable.connected,
+                    "address": session._turntable.address,
+                    "name": session._turntable.name,
+                    "devices": session._turntable.last_devices,
+                }).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1235,6 +1532,40 @@ def serve_ui(host: str = "0.0.0.0", port: int = 8080, out_dir: str = "scan_out")
                 session.stop_scan_and_fuse()
             elif self.path == "/api/scans/delete":
                 session.delete_scan(str(payload.get("id", "")))
+            elif self.path == "/api/bluetooth/scan":
+                try:
+                    devs = session.bt_scan(timeout_s=float(payload.get("timeout", 5.0)))
+                    body = json.dumps({"ok": True, "devices": devs}).encode("utf-8")
+                    self.send_response(200)
+                except Exception as exc:
+                    body = json.dumps({"ok": False, "error": str(exc), "devices": []}).encode("utf-8")
+                    self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            elif self.path == "/api/bluetooth/connect":
+                try:
+                    ok = session.bt_connect(str(payload.get("address", "")), payload.get("name"))
+                    body = json.dumps({"ok": ok, "status": session._turntable.last_status}).encode("utf-8")
+                    self.send_response(200 if ok else 500)
+                except Exception as exc:
+                    body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            elif self.path == "/api/bluetooth/disconnect":
+                session.bt_disconnect()
+            elif self.path == "/api/turntable/config":
+                session.configure_turntable(
+                    manual=payload.get("manual"),
+                    speed=payload.get("speed"),
+                    tilt=payload.get("tilt"),
+                    auto_tilt=payload.get("auto_tilt"),
+                    action=payload.get("action"),
+                )
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
