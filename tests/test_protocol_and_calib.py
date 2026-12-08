@@ -809,6 +809,7 @@ class MarkerAlignmentTests(unittest.TestCase):
                 sess._turntable.set_rotation_speed = MagicMock(return_value=True)  # type: ignore[method-assign]
                 sess._turntable.start_rotation = MagicMock(return_value=True)  # type: ignore[method-assign]
                 sess._turntable.stop_rotation = MagicMock(return_value=True)  # type: ignore[method-assign]
+                sess._turntable.stop_tilt = MagicMock(return_value=True)  # type: ignore[method-assign]
                 sess._turntable.set_tilt = MagicMock(return_value=True)  # type: ignore[method-assign]
 
                 class DummyFuser:
@@ -818,6 +819,7 @@ class MarkerAlignmentTests(unittest.TestCase):
                 sess._fuser = DummyFuser()  # type: ignore[assignment]
                 sess.tt_spinning = True
                 sess.tt_speed = 36.0
+                sess.tt_tilt = -10.0
                 sess.fps = 2.0
                 sess.mode = "laser"
                 sess.high_res = True
@@ -828,15 +830,27 @@ class MarkerAlignmentTests(unittest.TestCase):
                 self.assertEqual(sess.tt_speed, 90.0)
                 sess._turntable.set_rotation_speed.assert_called_with(90.0)
 
-                # 2. Lost tracking pauses turntable
+                # 2. Lost tracking pauses rotation & stops tilt
                 DummyFuser.tracking_state = "lost"
                 DummyFuser.missed_streak = 3
                 sess._turntable_auto_step()
                 self.assertFalse(sess.tt_spinning)
                 self.assertTrue(sess.tt_paused_tracking)
                 sess._turntable.stop_rotation.assert_called_once()
+                sess._turntable.stop_tilt.assert_called_once()
 
-                # 3. Tracking recovery resumes rotation cleanly
+                # 3. Continued lost tracking steps tilt back 1 deg at a time toward 0
+                sess._tt_last_tilt_recover_ts -= 1.0
+                sess._turntable_auto_step()
+                self.assertEqual(sess.tt_tilt, -9.0)
+                sess._turntable.set_tilt.assert_called_with(-9.0)
+
+                sess._tt_last_tilt_recover_ts -= 1.0
+                sess._turntable_auto_step()
+                self.assertEqual(sess.tt_tilt, -8.0)
+                sess._turntable.set_tilt.assert_called_with(-8.0)
+
+                # 4. Tracking recovery stops tilting back and resumes rotation cleanly
                 DummyFuser.tracking_state = "recovered"
                 DummyFuser.missed_streak = 0
                 sess.fps = 20.0
@@ -844,8 +858,17 @@ class MarkerAlignmentTests(unittest.TestCase):
                 sess._turntable_auto_step()
                 self.assertTrue(sess.tt_spinning)
                 self.assertFalse(sess.tt_paused_tracking)
+                self.assertEqual(sess.tt_tilt, -8.0)
                 self.assertEqual(sess.tt_speed, 18.0)
                 sess._turntable.start_rotation.assert_called_with(3600.0)
+
+                # 5. Auto-tilt ramps gently 1 deg at a time toward target instead of jumping
+                sess._tt_tilt_target = 12.0
+                sess.tt_tilt = 0.0
+                sess._tt_last_tilt_ts -= 1.0
+                sess._turntable_auto_step()
+                self.assertEqual(sess.tt_tilt, 1.0)
+                sess._turntable.set_tilt.assert_called_with(1.0)
             finally:
                 sess._turntable.shutdown()
 
