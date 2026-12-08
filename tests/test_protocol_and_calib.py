@@ -820,6 +820,7 @@ class MarkerAlignmentTests(unittest.TestCase):
                 sess.tt_spinning = True
                 sess.tt_speed = 36.0
                 sess.tt_tilt = -10.0
+                sess._tt_tilt_target = -10.0
                 sess.fps = 2.0
                 sess.mode = "laser"
                 sess.high_res = True
@@ -863,6 +864,7 @@ class MarkerAlignmentTests(unittest.TestCase):
                 sess._turntable.start_rotation.assert_called_with(3600.0)
 
                 # 5. Auto-tilt ramps gently 1 deg at a time toward target instead of jumping
+                DummyFuser.tracking_state = "ok"
                 sess._tt_tilt_target = 12.0
                 sess.tt_tilt = 0.0
                 sess._tt_last_tilt_ts -= 1.0
