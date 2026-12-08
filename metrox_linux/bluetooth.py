@@ -26,9 +26,9 @@ def compute_adaptive_speed(fps: float, mode: str = "full-field", high_res: bool 
     frames maintain dense angular overlap; higher framerate yields a lower sec/rev
     value (faster rotation). Result is snapped to 2.0 s/rev steps in [18.0, 90.0].
     """
-    eff_fps = max(0.5, float(fps) if fps > 0.1 else (2.3 if (mode == "laser" and high_res) else 10.0))
+    eff_fps = max(0.5, float(fps) if fps > 0.1 else (5.5 if (mode == "laser" and high_res) else 10.0))
     if mode == "laser":
-        target_deg_per_frame = 2.0 if high_res else 1.2
+        target_deg_per_frame = 1.2
     else:
         target_deg_per_frame = 1.8
     raw_sec_per_rev = 360.0 / (eff_fps * target_deg_per_frame)
@@ -156,6 +156,30 @@ class RevopointTurntableClient:
             self.last_devices = devices
         return devices
 
+    @staticmethod
+    def discover_known_revopoint_device() -> Optional[tuple[str, str]]:
+        """Return (address, name) of a known/cached Revopoint BLE accessory from bluetoothctl."""
+        try:
+            res = subprocess.run(["bluetoothctl", "devices"], capture_output=True, text=True, timeout=4.0)
+            for line in res.stdout.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) >= 3 and parts[0] == "Device" and "revo" in parts[2].lower():
+                    return parts[1].strip(), parts[2].strip()
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _clear_stale_bluez_link(address: str) -> None:
+        """Disconnect any stale BlueZ connection left by an earlier process before Bleak connects."""
+        try:
+            info = subprocess.run(["bluetoothctl", "info", address], capture_output=True, text=True, timeout=4.0)
+            if "Connected: yes" in info.stdout:
+                subprocess.run(["bluetoothctl", "disconnect", address], capture_output=True, text=True, timeout=5.0)
+                time.sleep(0.4)
+        except Exception:
+            pass
+
     def connect(self, address: str, name: Optional[str] = None, timeout_s: float = 15.0) -> bool:
         """Connect to a BLE accessory (e.g. REVO_DUAL_AXIS_TABLE) and subscribe to UART notifications."""
         from bleak import BleakClient
@@ -165,6 +189,7 @@ class RevopointTurntableClient:
             raise ValueError("Bluetooth address is required.")
 
         self.disconnect()
+        self._clear_stale_bluez_link(addr)
         self._bluetoothctl_trust(addr)
 
         async def _conn() -> tuple[Any, str]:
@@ -218,6 +243,23 @@ class RevopointTurntableClient:
         # Probe current speed/tilt cleanly
         self.send_command("+QT,TURNSPEED;", wait_rx_s=0.4)
         return True
+
+    def auto_connect_saved(self, timeout_s: float = 10.0) -> bool:
+        """Reconnect to the saved .turntable.json accessory or a known bluetoothctl Revopoint table."""
+        addr = self.address
+        name = self.name
+        if not addr:
+            known = self.discover_known_revopoint_device()
+            if known is None:
+                return False
+            addr, name = known
+        try:
+            return self.connect(addr, name=name, timeout_s=timeout_s)
+        except Exception as exc:
+            with self._lock:
+                self.connected = False
+                self.last_status = f"Auto-connect failed ({exc})"
+            return False
 
     def disconnect(self) -> None:
         with self._lock:

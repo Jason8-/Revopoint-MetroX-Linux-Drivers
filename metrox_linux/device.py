@@ -254,20 +254,20 @@ class MetroXDevice:
         gain: int = 3,
         laser_on: bool = True,
         keep_stream: bool = False,
+        gain_reg: str = "0x10",
+        b07: int = 58,
     ) -> None:
-        """Configure the MetroX for blue-laser line stereo capture (from Capture2)."""
+        """Configure the MetroX for blue-laser line stereo capture (from Capture2/Capture3)."""
         pulse_us = max(100, min(int(laser_exposure_us if laser_exposure_us is not None else exposure_us), 3000))
         sensor_gain = max(1, min(int(gain), 20)) * 12
         pwr = max(0, min(255, int(laser_power))) if laser_on else 0
-        gain_reg = "0x40" if width >= 1600 else "0x10"
-        b07 = 81 if width >= 1600 else 58
-        ir_exp = max(int(exposure_us), 15000 if width >= 1600 else 7000)
+        ir_exp = max(int(exposure_us), 7000)
         cmds = [
             preisp_cmd(0x484, 0),
             preisp_cmd(0x3001, 7),
             preisp_cmd(0x488, 0),
             preisp_cmd(0x903, gain_reg),
-            preisp_cmd(0xB07, b07),
+            preisp_cmd(0xB07, int(b07)),
             preisp_cmd(0xB05, 0),
             preisp_cmd(0xB03, 0),
             preisp_cmd(0x702, width, height, target="/dev/rk_preisp_1"),
@@ -301,15 +301,15 @@ class MetroXDevice:
         gain: int = 4,
         laser_power: int = 255,
         laser_on: bool = True,
-        gain_reg: str = "0x40",
+        gain_reg: str = "0x10",
         b07: Optional[int] = None,
     ) -> None:
         """Re-apply laser mode/trigger registers on an already-open laser UVC stream (no 0x702/0x483)."""
         pulse_us = max(100, min(int(exposure_us), 3000))
         sensor_gain = max(1, min(int(gain), 20)) * 12
         pwr = max(0, min(255, int(laser_power))) if laser_on else 0
-        ir_exp = max(int(exposure_us), 15000 if gain_reg != "0x10" else 7000)
-        b07_val = int(b07) if b07 is not None else (58 if gain_reg == "0x10" else 81)
+        ir_exp = max(int(exposure_us), 7000)
+        b07_val = int(b07) if b07 is not None else 58
         cmds = [
             preisp_cmd(0x3001, 7),
             preisp_cmd(0xB07, b07_val),

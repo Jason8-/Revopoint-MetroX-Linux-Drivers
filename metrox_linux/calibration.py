@@ -167,36 +167,34 @@ def parse_camparam_yaml(text: str) -> StereoCalibration:
     )
 
 
-def parse_float_bin(path: str | Path, fmt: str = "f") -> list[float]:
-    """Read raw IEEE-754 little-endian floats ('f' = float32, 'd' = float64) from a .bin file."""
-    blob = Path(path).read_bytes()
-    size = struct.calcsize(f"<{fmt}")
-    count = len(blob) // size
-    return list(struct.unpack_from(f"<{count}{fmt}", blob, 0))
+def parse_float_bin(path: str | Path, endian: str = "<", fmt: str = "f") -> list[float]:
+    """Read a raw binary float32/float64 array file (e.g. Q.bin, LC_RT.bin, Distort.bin)."""
+    raw = Path(path).read_bytes()
+    elem_size = struct.calcsize(fmt)
+    count = len(raw) // elem_size
+    return list(struct.unpack(f"{endian}{count}{fmt}", raw[: count * elem_size]))
 
 
-def write_ply(path: str | Path, points_xyz: Any, colors_rgb: Any = None) -> int:
-    """Write Nx3 float points (and optional Nx3 uint8 RGB colors) to an ASCII PLY."""
+def write_ply(path: str | Path, points_xyz: Any, colors_rgb: Any | None = None) -> int:
+    """Write an Nx3 float array (and optional Nx3 uint8 RGB) to an ASCII PLY file."""
     import numpy as np
 
-    pts = np.asarray(points_xyz, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError(f"Expected Nx3 points, got {pts.shape}")
-    valid = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0.0)
-    pts = pts[valid]
+    pts = np.asarray(points_xyz, dtype=np.float32)
+    mask = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0) & (pts[:, 2] < 5000)
+    pts = pts[mask]
 
-    cols = None
-    if colors_rgb is not None:
-        cols = np.asarray(colors_rgb, dtype=np.uint8)[valid]
+    has_color = colors_rgb is not None
+    if has_color:
+        cols = np.asarray(colors_rgb, dtype=np.uint8)[mask]
 
     with open(path, "w", encoding="utf-8") as f:
         f.write("ply\nformat ascii 1.0\n")
         f.write(f"element vertex {len(pts)}\n")
         f.write("property float x\nproperty float y\nproperty float z\n")
-        if cols is not None:
+        if has_color:
             f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
         f.write("end_header\n")
-        if cols is not None:
+        if has_color:
             for (x, y, z), (r, g, b) in zip(pts, cols):
                 f.write(f"{x:.3f} {y:.3f} {z:.3f} {int(r)} {int(g)} {int(b)}\n")
         else:
@@ -271,6 +269,32 @@ def reconstruct_pointcloud(
     valid = np.abs(disp) > 1.0
     pts_3d = cv2.reprojectImageTo3D(disp, q_mat)
     return write_ply(out_ply, pts_3d[valid])
+
+
+def load_factory_rectify_rotations(calib_dir: str | Path, calib: StereoCalibration):
+    """Load factory rectification rotations (R1, R2) from mapparamL.bin and mapparamR.bin."""
+    import numpy as np
+
+    d = Path(calib_dir)
+    ml_p, mr_p = d / "mapparamL.bin", d / "mapparamR.bin"
+    if not (ml_p.exists() and mr_p.exists()):
+        return None
+    try:
+        bl, br = ml_p.read_bytes(), mr_p.read_bytes()
+        if len(bl) < 12 + 34 * 4 or len(br) < 12 + 34 * 4:
+            return None
+        vl = np.frombuffer(bl[12 : 12 + 34 * 4], dtype=np.float32).astype(np.float64)
+        vr = np.frombuffer(br[12 : 12 + 34 * 4], dtype=np.float32).astype(np.float64)
+        pl = np.array(calib.p_l, dtype=np.float64).reshape(3, 4)[:, :3]
+        pr = np.array(calib.p_r, dtype=np.float64).reshape(3, 4)[:, :3]
+        r1 = (vl[25:34].reshape(3, 3) @ pl).T
+        r2 = (vr[25:34].reshape(3, 3) @ pr).T
+        for rm in (r1, r2):
+            if np.max(np.abs(rm @ rm.T - np.eye(3))) > 1e-3 or abs(np.linalg.det(rm) - 1.0) > 1e-3:
+                return None
+        return r1, r2
+    except Exception:
+        return None
 
 
 def extract_calib_from_pcapng(pcap_path: str | Path, out_dir: str | Path) -> dict[str, int]:

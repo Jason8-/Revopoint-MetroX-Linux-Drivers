@@ -337,9 +337,9 @@ class MarkerAlignmentTests(unittest.TestCase):
         lowered = [c.lower() for c in cmds]
         self.assertTrue(any("0x484 0" in c for c in lowered))
         self.assertTrue(any("0x3001 7" in c for c in lowered))
-        self.assertTrue(any("0x903 0x40" in c for c in lowered))
-        self.assertTrue(any("0xb07 81" in c for c in lowered))
-        self.assertTrue(any("0x910 15000" in c for c in lowered))
+        self.assertTrue(any("0x903 0x10" in c for c in lowered))
+        self.assertTrue(any("0xb07 58" in c for c in lowered))
+        self.assertTrue(any("0x910 7000" in c for c in lowered))
         self.assertTrue(any("0xb01 1" in c for c in lowered))
         self.assertTrue(any("0x48d 0" in c for c in lowered))
 
@@ -365,20 +365,19 @@ class MarkerAlignmentTests(unittest.TestCase):
         dev.activate_laser_stream(exposure_us=1400, gain=6, laser_power=255, laser_on=True)
         lowered = [c.lower() for c in cmds]
         self.assertTrue(any("0x3001 7" in c for c in lowered))
-        self.assertTrue(any("0x903 0x40" in c for c in lowered))
-        self.assertTrue(any("0xb07 81" in c for c in lowered))
-        self.assertTrue(any("0x910 15000" in c for c in lowered))
+        self.assertTrue(any("0x903 0x10" in c for c in lowered))
+        self.assertTrue(any("0xb07 58" in c for c in lowered))
+        self.assertTrue(any("0x910 7000" in c for c in lowered))
         self.assertTrue(any("0x48d 255" in c for c in lowered))
         self.assertTrue(any("0xb04 1" in c for c in lowered))
         self.assertFalse(any("0x702" in c for c in lowered))
         self.assertFalse(any("0x483" in c for c in lowered))
 
         cmds.clear()
-        dev.activate_laser_stream(exposure_us=950, gain=4, laser_power=255, laser_on=True, gain_reg="0x10")
+        dev.activate_laser_stream(exposure_us=950, gain=4, laser_power=255, laser_on=True, gain_reg="0x40", b07=81)
         lowered_s = [c.lower() for c in cmds]
-        self.assertTrue(any("0x903 0x10" in c for c in lowered_s))
-        self.assertTrue(any("0xb07 58" in c for c in lowered_s))
-        self.assertTrue(any("0x910 7000" in c for c in lowered_s))
+        self.assertTrue(any("0x903 0x40" in c for c in lowered_s))
+        self.assertTrue(any("0xb07 81" in c for c in lowered_s))
 
         errors: list[Exception] = []
 
@@ -840,21 +839,22 @@ class MarkerAlignmentTests(unittest.TestCase):
                 sess._turntable.stop_rotation.assert_called_once()
                 sess._turntable.stop_tilt.assert_called_once()
 
-                # 3. Continued lost tracking steps tilt back 1 deg at a time toward 0
-                sess._tt_last_tilt_recover_ts -= 1.0
+                # 3. Continued lost tracking steps tilt back 1 deg at a time toward 0 (1s cadence)
+                sess._tt_last_tilt_recover_ts -= 1.1
                 sess._turntable_auto_step()
                 self.assertEqual(sess.tt_tilt, -9.0)
                 sess._turntable.set_tilt.assert_called_with(-9.0)
 
-                sess._tt_last_tilt_recover_ts -= 1.0
+                sess._tt_last_tilt_recover_ts -= 1.1
                 sess._turntable_auto_step()
                 self.assertEqual(sess.tt_tilt, -8.0)
                 sess._turntable.set_tilt.assert_called_with(-8.0)
 
-                # 4. Tracking recovery stops tilting back and resumes rotation cleanly
+                # 4. Tracking recovery stops tilting back and resumes rotation cleanly using scan_fps
                 DummyFuser.tracking_state = "recovered"
                 DummyFuser.missed_streak = 0
-                sess.fps = 20.0
+                sess.fps = 22.0
+                sess.scan_fps = 16.0
                 sess.high_res = False
                 sess._turntable_auto_step()
                 self.assertTrue(sess.tt_spinning)
@@ -865,14 +865,73 @@ class MarkerAlignmentTests(unittest.TestCase):
 
                 # 5. Auto-tilt ramps gently 1 deg at a time toward target instead of jumping
                 DummyFuser.tracking_state = "ok"
-                sess._tt_tilt_target = 12.0
+                sess._tt_tilt_target = 6.0
                 sess.tt_tilt = 0.0
-                sess._tt_last_tilt_ts -= 1.0
+                sess._tt_last_tilt_ts -= 1.1
                 sess._turntable_auto_step()
                 self.assertEqual(sess.tt_tilt, 1.0)
                 sess._turntable.set_tilt.assert_called_with(1.0)
             finally:
                 sess._turntable.shutdown()
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2") is not None, "opencv-python (cv2) not installed")
+    def test_factory_rectify_bank_classification_and_dx_bias(self) -> None:
+        import numpy as np
+        from metrox_linux.calibration import load_factory_rectify_rotations
+        from metrox_linux.scanner import _match_laser_curves, classify_laser_bank
+
+        cal = parse_camparam_yaml(SAMPLE_YAML)
+        with tempfile.TemporaryDirectory() as tmp:
+            # Synthesize valid mapparamL/R.bin storing H_inv = R_gt^T @ P[:3,:3]^-1
+            pl3 = np.array(cal.p_l, dtype=np.float64)[:, :3]
+            pr3 = np.array(cal.p_r, dtype=np.float64)[:, :3]
+            a = np.deg2rad(11.0)
+            r1_gt = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(a), -np.sin(a)], [0.0, np.sin(a), np.cos(a)]])
+            r2_gt = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(-a), -np.sin(-a)], [0.0, np.sin(-a), np.cos(-a)]])
+            for fname, r_gt, p3 in [("mapparamL.bin", r1_gt, pl3), ("mapparamR.bin", r2_gt, pr3)]:
+                h_inv = r_gt.T @ np.linalg.inv(p3)
+                buf = bytearray(148)
+                struct.pack_into("<3I", buf, 0, 1200, 1600, 5)
+                arr = np.zeros(34, dtype=np.float32)
+                arr[25:34] = h_inv.astype(np.float32).ravel()
+                buf[12 : 12 + 34 * 4] = arr.tobytes()
+                Path(tmp, fname).write_bytes(bytes(buf))
+            rot = load_factory_rectify_rotations(tmp, cal)
+            self.assertIsNotNone(rot)
+            r1_rec, r2_rec = rot
+            self.assertTrue(np.allclose(r1_rec, r1_gt, atol=1e-4))
+            self.assertTrue(np.allclose(r2_rec, r2_gt, atol=1e-4))
+
+        # Test bank classification ('\\' vs '/')
+        h, w = 600, 800
+        for sign, expected in [(0.45, "\\"), (-0.45, "/")]:
+            img = np.full((h, w), 10, dtype=np.uint8)
+            for off in (150.0, 280.0):
+                for x in range(150, 500):
+                    yc = int(round(off + sign * (x - 300)))
+                    if 3 <= yc < h - 3:
+                        img[yc - 1 : yc + 2, x] = 220
+            self.assertEqual(classify_laser_bank(img), expected)
+
+        # Test <3 marker pairs early return in _match_markers_raw_with_dx
+        from metrox_linux.scanner import _match_markers_raw_with_dx
+
+        empty_pts, empty_dx = _match_markers_raw_with_dx([], [], cal, 800, 600)
+        self.assertEqual(empty_pts.shape, (0, 3))
+        self.assertEqual(empty_dx, 0.0)
+
+        # Test dx_bias compensation removes crossing Z error between '\' and '/' stripes
+        d_true = 20.0
+        slope = 0.5
+        cl_bs = {x: 300.0 + slope * (x - 400) for x in range(360, 441)}
+        cr_bs = {x: 300.0 + slope * ((x + 1.0) - 400) - d_true for x in range(359, 441)}
+        cl_sl = {x: 300.0 - slope * (x - 400) for x in range(360, 441)}
+        cr_sl = {x: 300.0 - slope * ((x + 1.0) - 400) - d_true for x in range(359, 441)}
+        xyz_bs = _match_laser_curves([cl_bs], [cr_bs], cal, 800, 600, dx_bias=1.0)
+        xyz_sl = _match_laser_curves([cl_sl], [cr_sl], cal, 800, 600, dx_bias=1.0)
+        p_bs = xyz_bs[np.argmin(np.abs(xyz_bs[:, 0] - 0.0))]
+        p_sl = xyz_sl[np.argmin(np.abs(xyz_sl[:, 0] - 0.0))]
+        self.assertAlmostEqual(float(p_bs[2]), float(p_sl[2]), delta=0.05)
 
 
 if __name__ == "__main__":
